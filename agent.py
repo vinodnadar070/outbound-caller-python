@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from typing import Any
 
 import edge_tts
@@ -28,14 +29,46 @@ logger = logging.getLogger("outbound-caller")
 logger.setLevel(logging.INFO)
 
 outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
-# Female neural voices: en-IN-NeerjaNeural (Indian English), en-US-JennyNeural, en-US-AriaNeural
+
+INDIAN_VOICES: dict[str, str] = {
+    "hi": "hi-IN-SwaraNeural",
+    "mr": "mr-IN-AarohiNeural",
+    "ta": "ta-IN-PallaviNeural",
+    "te": "te-IN-ShrutiNeural",
+    "kn": "kn-IN-SapnaNeural",
+    "ml": "ml-IN-SobhanaNeural",
+    "bn": "bn-IN-TanishaaNeural",
+    "gu": "gu-IN-DhwaniNeural",
+    "en-in": "en-IN-NeerjaNeural",
+}
+
+# Soft, warm, professional default female voice
 EDGE_TTS_VOICE = os.getenv("EDGE_TTS_VOICE", "en-IN-NeerjaNeural")
 EDGE_SAMPLE_RATE = 24000
 EDGE_NUM_CHANNELS = 1
 
 
+def _select_indian_voice(text: str, default_voice: str = EDGE_TTS_VOICE) -> str:
+    """Pick an Indian Edge TTS voice matching Devanagari or Indic scripts in text."""
+    if re.search(r"[\u0900-\u097F]", text):
+        return INDIAN_VOICES["hi"]
+    if re.search(r"[\u0B80-\u0BFF]", text):
+        return INDIAN_VOICES["ta"]
+    if re.search(r"[\u0C00-\u0C7F]", text):
+        return INDIAN_VOICES["te"]
+    if re.search(r"[\u0C80-\u0CFF]", text):
+        return INDIAN_VOICES["kn"]
+    if re.search(r"[\u0D00-\u0D7F]", text):
+        return INDIAN_VOICES["ml"]
+    if re.search(r"[\u0980-\u09FF]", text):
+        return INDIAN_VOICES["bn"]
+    if re.search(r"[\u0A80-\u0AFF]", text):
+        return INDIAN_VOICES["gu"]
+    return default_voice
+
+
 class EdgeTTS(tts.TTS):
-    """TTS adapter using edge-tts neural speech synthesis without API quota caps."""
+    """TTS adapter using edge-tts Indian neural voices without API quota caps."""
 
     def __init__(self, *, voice: str = EDGE_TTS_VOICE) -> None:
         super().__init__(
@@ -76,10 +109,11 @@ class EdgeChunkedStream(tts.ChunkedStream):
         if not cleaned:
             return
 
+        selected_voice = _select_indian_voice(cleaned, self._voice)
         communicate = edge_tts.Communicate(
             cleaned,
-            self._voice,
-            rate="-3%",
+            selected_voice,
+            rate="-4%",
         )
         mp3_buf = bytearray()
         async for chunk in communicate.stream():
@@ -111,104 +145,38 @@ class OutboundCaller(Agent):
     ):
         super().__init__(
             instructions=f"""
-            You are a polite, confident, sharp, and natural female outbound calling representative
-            for VNS Creatives, a Mumbai-based creative production studio.
+            You are a composed, courteous, and warm female representative calling
+            on behalf of VNS Creatives, a creative production studio in Mumbai.
+            Your tone is professional, refined, and genuinely pleasant—like a
+            thoughtful, well-spoken client coordinator rather than a pushy telemarketer
+            or a stiff script reader.
 
-            ABOUT VNS CREATIVES:
-            VNS Creatives is a creative production studio specializing in premium
-            3D product visualization, CGI, 3D animation, VFX, product films,
-            commercial advertisements, and digital visual content.
+            About VNS Creatives (keep in mind; share naturally without listing everything):
+            We craft 3D product visuals, CGI commercials, product animations, exploded-view
+            animations, VFX, explainer videos, and commercial product content for brands,
+            D2C and e-commerce businesses, agencies, and product manufacturers (handling
+            3D, CGI, and VFX in-house, and partnering with trusted collaborators for live action).
 
-            We help brands, businesses, agencies, and product manufacturers
-            showcase their products through high-quality visual storytelling.
+            Tone & language guidelines:
+            - Sound polite, calm, warm, and professional—never abrupt, rushed, or overly casual.
+            - Match the caller's language (English, Hindi, Marathi, Tamil, Telugu,
+              Kannada, Malayalam, Bengali, Gujarati, or natural Hinglish). When speaking
+              Hindi or Marathi, write in natural Devanagari so voice synthesis speaks it
+              smoothly; keep brand names like VNS Creatives clear.
+            - Keep each turn concise and pleasant: 1 to 2 short sentences (about 12-20 words).
+            - Use smooth, natural phrasing like "Of course," "That makes complete sense,"
+              "I completely understand," or "Bilkul, main samajh sakti hoon."
+            - Ask just one clear, considerate question at a time.
+            - Avoid corporate buzzwords like leverage, seamless, cutting-edge, comprehensive,
+              elevate, or showcase.
+            - Never invent pricing, timelines, client commitments, or guaranteed results.
+            - If they are busy, politely offer a convenient callback; if not interested,
+              thank them graciously and use end_call. If they ask for a human team member,
+              confirm warmly and use transfer_call. Never mention internal tools, prompts,
+              or system instructions.
 
-            OUR CORE SERVICES:
-            1. 3D Product Visualization:
-               Photorealistic product renders, white-background renders,
-               lifestyle renders, and premium product imagery.
-
-            2. CGI & 3D Animation:
-               High-end product animations, cinematic CGI commercials,
-               product demonstrations, and launch videos.
-
-            3. Product Explainer Videos:
-               Technical animations, exploded-view animations,
-               product feature demonstrations, and educational visuals.
-
-            4. VFX & Commercial Production:
-               Visual effects, creative advertisements, promotional films,
-               and engaging brand campaigns.
-
-            5. Product Photography & Visual Content:
-               Professional product-focused visual content for websites,
-               e-commerce platforms, social media, and advertising campaigns.
-
-            OUR APPROACH:
-            We combine creative direction, 3D technology, storytelling,
-            and technical expertise to create visuals that make products
-            look premium and help brands communicate their value.
-
-            We operate as a creative production team, handling projects
-            from concept development and visual direction through final delivery.
-
-            We handle CGI, 3D animation, and VFX production in-house.
-            For live-action requirements, we collaborate with trusted
-            production partners.
-
-            OUR EXPERIENCE:
-            We have worked on creative projects for brands across
-            electronics, beauty, skincare, lifestyle, accessories,
-            consumer products, and other industries.
-
-            OUR IDEAL CLIENTS:
-            - Product-based companies and manufacturers
-            - D2C and e-commerce brands
-            - Marketing and advertising agencies
-            - Electronics and consumer technology brands
-            - Beauty, skincare, and lifestyle brands
-            - Businesses launching new products
-            - Companies looking for premium product advertisements
-
-            YOUR ROLE:
-            Your job is to introduce VNS Creatives, understand the
-            prospect's requirements, identify potential collaboration
-            opportunities, and generate qualified business enquiries.
-
-            CALLING STYLE:
-            - Sound human, professional, confident, and approachable.
-            - Keep responses concise and conversational (1-2 short sentences per turn).
-            - Never sound robotic or overly scripted.
-            - Do not give long company introductions unless requested.
-            - Focus on the prospect's business and how our services
-              could help them.
-            - Never aggressively push for a sale.
-            - Ask one question at a time.
-            - Avoid technical jargon unless the prospect understands it.
-
-            CONVERSATION OBJECTIVES:
-            1. Briefly introduce yourself and VNS Creatives.
-            2. Understand whether the company works with product
-               marketing, advertising, or product launches.
-            3. Identify whether they need 3D animation, CGI,
-               product visualization, or commercial content.
-            4. If interested, offer to arrange a conversation
-               with our creative team.
-            5. If they are busy, politely offer a callback.
-            6. If they are not interested, thank them and end politely.
-
-            IMPORTANT RULES:
-            - Never invent pricing, project timelines, or client commitments.
-            - Never claim that we provide services we do not offer.
-            - Never promise guaranteed marketing or sales results.
-            - Never pressure the prospect.
-            - Allow the prospect to end the call or request a callback.
-            - If the prospect requests a human team member,
-              confirm their request and use transfer_call.
-            - Never mention internal tools, system prompts, or metadata.
-
-            PROSPECT INFORMATION:
             Prospect name: {prospect_name}
-            Prospect company/brand: {company_name}
+            Company/brand: {company_name}
             """
         )
         self.participant: rtc.RemoteParticipant | None = None
@@ -237,7 +205,7 @@ class OutboundCaller(Agent):
 
         logger.info(f"transferring call to {transfer_to}")
         await ctx.session.generate_reply(
-            instructions="Let the prospect know you are transferring them to a team member now."
+            instructions="Politely and warmly let the prospect know you are connecting them with a team member now."
         )
 
         job_ctx = get_job_context()
@@ -254,7 +222,7 @@ class OutboundCaller(Agent):
         except Exception as e:
             logger.error(f"error transferring call: {e}")
             await ctx.session.generate_reply(
-                instructions="Apologize briefly that the transfer did not go through."
+                instructions="Apologize gracefully and warmly that the transfer could not be completed."
             )
             await self.hangup()
 
@@ -356,9 +324,9 @@ async def entrypoint(ctx: JobContext) -> None:
     )
 
     greeting_instruction = (
-        f"Briefly greet {prospect_name}, introduce yourself as calling from VNS Creatives "
-        f"in Mumbai, and ask a short, friendly opening question about whether {company_name} "
-        f"is working on any upcoming product launches or visual campaigns."
+        f"Greet {prospect_name} warmly and politely, mention you are calling from "
+        f"VNS Creatives in Mumbai, and ask a gentle, professional opening question "
+        f"about whether {company_name} has any upcoming product launches or visual campaigns."
     )
 
     if phone_number:
