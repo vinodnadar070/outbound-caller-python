@@ -47,6 +47,13 @@ outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
 # Models are env-configurable so you can swap without editing code.
 # Check https://console.groq.com/docs/models for the current list if this ever 404s.
 LLM_MODEL = os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b")
+# If LLM_MODEL hits a rate limit or errors, these are tried next (comma separated).
+# Groq quotas are per model, so each fallback has its own daily budget.
+LLM_FALLBACKS = [
+    m.strip()
+    for m in os.getenv("GROQ_LLM_FALLBACKS", "llama-3.3-70b-versatile,llama-3.1-8b-instant").split(",")
+    if m.strip() and m.strip() != LLM_MODEL
+]
 STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3")
 STT_LANGUAGE = os.getenv("STT_LANGUAGE", "auto")  # "auto" = detect every utterance
 
@@ -74,6 +81,7 @@ SARVAM_TTS_MODEL = os.getenv("SARVAM_TTS_MODEL", "bulbul:v3")
 SARVAM_SPEAKER = os.getenv("SARVAM_SPEAKER", "ritu")
 FISH_TTS_MODEL = os.getenv("FISH_TTS_MODEL", "s2.1-pro-free")
 FISH_VOICE_ID = os.getenv("FISH_VOICE_ID", "")
+FISH_LATENCY = os.getenv("FISH_LATENCY", "balanced")  # check Fish docs for current values
 FISH_SPEED = float(os.getenv("FISH_SPEED", "1.1"))  # 1.0 = normal, 1.1-1.2 = a little faster
 EDGE_SAMPLE_RATE = 24000
 EDGE_NUM_CHANNELS = 1
@@ -258,6 +266,24 @@ class EdgeChunkedStream(tts.ChunkedStream):
         logger.info(f"edge-tts done, {len(mp3)} bytes")
 
 
+# One shared HTTP session for Fish: a new session per sentence pays DNS + TLS every time.
+_fish_http: aiohttp.ClientSession | None = None
+
+
+def _get_fish_http() -> aiohttp.ClientSession:
+    global _fish_http
+    if _fish_http is None or _fish_http.closed:
+        _fish_http = aiohttp.ClientSession()
+    return _fish_http
+
+
+async def _close_fish_http() -> None:
+    global _fish_http
+    if _fish_http is not None and not _fish_http.closed:
+        await _fish_http.close()
+    _fish_http = None
+
+
 # --- Fish Audio TTS -------------------------------------------------------------
 class FishTTS(tts.TTS):
     """Fish Audio TTS adapter (buffered, MP3)."""
@@ -311,7 +337,7 @@ class FishChunkedStream(tts.ChunkedStream):
             "text": cleaned,
             "format": "mp3",
             "mp3_bitrate": 128,
-            "latency": "balanced",
+            "latency": FISH_LATENCY,
             "prosody": {"speed": FISH_SPEED, "volume": 0},
         }
         if self._voice_id:
@@ -347,38 +373,38 @@ class FishChunkedStream(tts.ChunkedStream):
         # 2) Stream from Fish: start playing as soon as the first bytes arrive.
         audio = bytearray()
         started = False
-        async with aiohttp.ClientSession() as http:
-            async with http.post(
-                "https://api.fish.audio/v1/tts",
-                json=payload,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=25, sock_read=15),
-            ) as resp:
-                if resp.status != 200:
-                    body = (await resp.text())[:200]
-                    raise RuntimeError(f"Fish TTS HTTP {resp.status}: {body}")
-                async for chunk in resp.content.iter_chunked(2048):
-                    if not chunk:
-                        continue
-                    if not started:
-                        # Initialise only after real audio arrives, so the Edge
-                        # fallback can still take over if Fish fails before this.
-                        output_emitter.initialize(
-                            request_id=f"fish-tts-{id(self)}",
-                            sample_rate=EDGE_SAMPLE_RATE,
-                            num_channels=EDGE_NUM_CHANNELS,
-                            mime_type="audio/mp3",
-                        )
-                        started = True
-                    audio.extend(chunk)
-                    output_emitter.push(chunk)
+        http = _get_fish_http()
+        async with http.post(
+            "https://api.fish.audio/v1/tts",
+            json=payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=25, sock_read=15),
+        ) as resp:
+            if resp.status != 200:
+                body = (await resp.text())[:200]
+                raise RuntimeError(f"Fish TTS HTTP {resp.status}: {body}")
+            async for chunk in resp.content.iter_chunked(2048):
+                if not chunk:
+                    continue
+                if not started:
+                    # Initialise only after real audio arrives, so the Edge
+                    # fallback can still take over if Fish fails before this.
+                    output_emitter.initialize(
+                        request_id=f"fish-tts-{id(self)}",
+                        sample_rate=EDGE_SAMPLE_RATE,
+                        num_channels=EDGE_NUM_CHANNELS,
+                        mime_type="audio/mp3",
+                    )
+                    started = True
+                audio.extend(chunk)
+                output_emitter.push(chunk)
 
         if not started:
             raise RuntimeError("Fish TTS returned no audio bytes")
         output_emitter.flush()
         logger.info(f"fish-tts done, {len(audio)} bytes")
 
-        if len(cleaned) < 300:
+        if len(cleaned) < TTS_CACHE_MAX_CHARS:
             try:
                 await asyncio.to_thread(db.tts_put, key, bytes(audio))
             except Exception as e:
@@ -444,6 +470,58 @@ async def _llm_selftest(model: Any) -> None:
                 await stream.aclose()
             except Exception:
                 pass
+
+
+# --- Fast replies: FAQ + introduction from the database (no LLM call) -------------
+FAQ_ENABLED = os.getenv("FAQ_ENABLED", "1") == "1"
+FAQ_MAX_WORDS = int(os.getenv("FAQ_MAX_WORDS", "12"))  # longer sentences go to the LLM
+_NEVER = re.compile(r"(?!x)x")  # a pattern that never matches (used for the intro row)
+
+# First reply after the opener: "yes / sure / go ahead" and not "busy / not now".
+_YES = re.compile(
+    r"\b(yes|yeah|yep|yup|sure|ok|okay|alright|go ahead|please|haan|han|ha|bolo|boliye|bolna)\b"
+    r"|हाँ|हां|ठीक|बोलिए|बोलो|जी|चलेगा",
+    re.I,
+)
+_NO = re.compile(
+    r"\b(no|not|busy|later|driving|meeting|don't|dont|can't|cant|nahi|nahin|wrong)\b"
+    r"|नहीं|बाद में|व्यस्त",
+    re.I,
+)
+
+# Extra lead info to record when a FAQ answer is used (the LLM never saw the turn).
+_NOTE_FOR_TAG: dict[str, tuple[str, str]] = {
+    "portfolio": ("followup", "asked for portfolio, channel not chosen yet"),
+}
+
+_bg_tasks: set[asyncio.Task] = set()
+
+
+def _compile_faq(rows: list[tuple[str, str, str, str]]) -> dict[str, list[tuple[str, re.Pattern, str]]]:
+    """(tag, lang, pattern, answer) rows -> {lang: [(tag, compiled_regex, answer)]}."""
+    out: dict[str, list[tuple[str, re.Pattern, str]]] = {}
+    for tag, lang, pattern, answer in rows:
+        try:
+            rx = re.compile(pattern, re.I) if pattern else _NEVER
+        except re.error as e:
+            logger.warning(f"bad faq pattern [{lang}/{tag}]: {e!r}")
+            continue
+        out.setdefault(lang, []).append((tag, rx, answer))
+    return out
+
+
+def _log_question_bg(phone: str | None, lang: str, text: str, handled_by: str) -> None:
+    """Record the caller's question without slowing down the reply."""
+
+    async def _run() -> None:
+        try:
+            await asyncio.to_thread(db.log_question, phone, lang, text, handled_by)
+        except Exception as e:
+            logger.warning(f"question log failed: {e!r}")
+
+    task = asyncio.create_task(_run())
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
 
 
 class OutboundCaller(Agent):
@@ -517,7 +595,8 @@ HOW YOU SPEAK:
 - Sound human. Start many replies with a tiny natural sound or word, then a comma,
   then the answer: "हम्म,", "हाँ,", "अच्छा,", "ओह,", "ओके,", "Hmm,", "Right,",
   "Oh nice,", "Okay,", "Got it,". Not in every reply, and never more than one.
-- Keep every reply to two short sentences, about 20 words at most. Never list
+- Keep every reply to two short sentences, about 20 words at most (the introduction
+  right after they agree to talk can be three short sentences). Never list
   more than two things. If they ask what you do, name two or three things in a few
   words and ask what they need. Never read out the whole list of services.
 - Vary your openings. Do not start many turns with "I understand".
@@ -526,6 +605,12 @@ HOW YOU SPEAK:
 - Do not repeat the same question twice. Do not repeat what they just said back to them.
 
 HOW THE CONVERSATION GOES:
+0. Right after they say yes to the opening question, introduce the studio before you
+   ask anything: VNS Creatives is a creative studio based in Mumbai that makes product
+   images, product animations and VFX videos for social media and websites, with a
+   professional finish. Then ask one light question, like whether they have a product
+   they want to promote. Do this once, in about three short sentences. If they say it
+   is not a good time, skip the introduction and offer a callback.
 1. Answer their question first, honestly and directly, then at most one gentle
    follow-up question.
 2. If they have no requirement right now, accept it warmly. Do not try to
@@ -549,6 +634,8 @@ HOW THE CONVERSATION GOES:
 HARD RULES:
 - Never invent prices, timelines, turnaround times, awards, client counts, or
   results. If you do not know something, say the team can confirm it.
+- If asked how long a video or image takes, say it depends on the product and how
+  complex it is, and the team will confirm a proper timeline. Never give a number.
 - Never say a discovery call is confirmed. The team confirms by message.
 - If asked whether you are an AI, say honestly that you are an AI assistant
   calling for VNS Creatives, and offer a human team member.
@@ -568,6 +655,10 @@ Company or brand: {company_name}
         self.notes: dict[str, Any] = {}
         self.lang: str = "en"  # every call starts in English
         self.stt_ref: Any = None  # set by entrypoint so we can steer the STT fallback
+        self.faq: dict[str, list[tuple[str, re.Pattern, str]]] = {}  # loaded from the db
+        self._faq_used: set[str] = set()  # each FAQ answer is given once; a repeat goes to the LLM
+        self._turns = 0
+        self.intro_done = False
 
     # --- language tracking ---------------------------------------------------
     def update_language(self, code: str | None, text: str) -> None:
@@ -606,7 +697,61 @@ Company or brand: {company_name}
             raise StopResponse()
         # Backstop in case the transcription event was missed
         self.update_language(None, text)
+
+        self._turns += 1
+        phone = self.dial_info.get("phone_number")
+        fast = self._fast_reply(text)
+        if fast:
+            handled_by, answer = fast
+            logger.info(f"fast reply [{handled_by}] (no LLM call): {answer[:60]!r}")
+            _log_question_bg(phone, self.lang, text, handled_by)
+            self.session.say(answer)
+            raise StopResponse()
+
+        _log_question_bg(phone, self.lang, text, "llm")
         turn_ctx.add_message(role="system", content=self._lang_note())
+
+    def _fast_reply(self, text: str) -> tuple[str, str] | None:
+        """Return (handled_by, answer) for a turn we can answer from the database, else None."""
+        if not FAQ_ENABLED or not self.faq:
+            return None
+        rows = self.faq.get(self.lang)
+        if not rows:
+            return None  # no rows for this language: the LLM handles it
+        words = len(text.split())
+
+        # 1) First reply after the opener ("yes, go ahead") -> company introduction.
+        if (
+            self._turns == 1
+            and not self.intro_done
+            and words <= 6
+            and _YES.search(text)
+            and not _NO.search(text)
+        ):
+            for tag, _rx, answer in rows:
+                if tag == "intro":
+                    self.intro_done = True
+                    return "intro", answer
+
+        # 2) Common questions. Long sentences and questions that match two topics go to the LLM.
+        if words > FAQ_MAX_WORDS:
+            return None
+        hits = [
+            (tag, answer)
+            for tag, rx, answer in rows
+            if tag != "intro" and tag not in self._faq_used and rx.search(text)
+        ]
+        if len(hits) != 1:
+            return None
+        tag, answer = hits[0]
+        self._faq_used.add(tag)
+        if tag == "services":
+            self.intro_done = True
+        self.notes["faq_asked"] = ",".join(sorted(self._faq_used))
+        if tag in _NOTE_FOR_TAG:
+            key, value = _NOTE_FOR_TAG[tag]
+            self.notes.setdefault(key, value)
+        return f"faq:{tag}", answer
 
     def set_participant(self, participant: rtc.RemoteParticipant) -> None:
         self.participant = participant
@@ -802,12 +947,28 @@ def _make_tts():
     return EdgeTTS()
 
 
-def _make_llm() -> groq.LLM:
+def _make_one_llm(model: str) -> groq.LLM:
     # gpt-oss models "think" before answering; keep that short for phone latency.
+    if "gpt-oss" in model:
+        try:
+            return groq.LLM(model=model, reasoning_effort="low")
+        except TypeError:
+            pass
+    return groq.LLM(model=model)
+
+
+def _make_llm():
+    """Primary model, then the fallbacks. A 429 or error on one model moves to the next."""
+    primary = _make_one_llm(LLM_MODEL)
+    if not LLM_FALLBACKS:
+        return primary
     try:
-        return groq.LLM(model=LLM_MODEL, reasoning_effort="low")
-    except TypeError:
-        return groq.LLM(model=LLM_MODEL)
+        chain = [primary] + [_make_one_llm(m) for m in LLM_FALLBACKS]
+        logger.info(f"LLM chain: {[LLM_MODEL] + LLM_FALLBACKS}")
+        return lk_llm.FallbackAdapter(chain)
+    except Exception as e:
+        logger.error(f"LLM FallbackAdapter unavailable ({e!r}), using {LLM_MODEL} only")
+        return primary
 
 
 # --- Smart Whisper STT: detect language, retry if the label is implausible -----
@@ -1003,6 +1164,13 @@ async def entrypoint(ctx: JobContext):
         memory=memory,
     )
 
+    try:
+        agent.faq = _compile_faq(await asyncio.to_thread(db.faq_all))
+        faq_counts = {lang: len(rows) for lang, rows in agent.faq.items()}
+        logger.info(f"faq loaded: {faq_counts}")
+    except Exception as e:
+        logger.warning(f"could not load faq, every turn will use the LLM: {e!r}")
+
     asyncio.create_task(_webhook_selftest())
     llm_inst = _make_llm()
     asyncio.create_task(_llm_selftest(llm_inst))
@@ -1058,6 +1226,10 @@ async def entrypoint(ctx: JobContext):
     async def _on_shutdown(*_args):
         logger.info("shutdown: saving call record")
         await _save_call_record(agent, session, ctx)
+        try:
+            await _close_fish_http()
+        except Exception as e:
+            logger.warning(f"could not close fish session: {e!r}")
 
     ctx.add_shutdown_callback(_on_shutdown)
 
