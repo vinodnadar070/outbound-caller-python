@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import aiohttp
 import edge_tts
 import openai
 from dotenv import load_dotenv
@@ -45,7 +46,12 @@ outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
 
 # Models are env-configurable so you can swap without editing code.
 # Check https://console.groq.com/docs/models for the current list if this ever 404s.
-LLM_MODEL = os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b")
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini" if os.getenv("GOOGLE_API_KEY") else "groq").lower()
+LLM_MODEL = (
+    os.getenv("GEMINI_LLM_MODEL", "gemini-2.5-flash")
+    if LLM_PROVIDER == "gemini"
+    else os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b")
+)
 STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3")
 STT_LANGUAGE = os.getenv("STT_LANGUAGE", "auto")  # "auto" = detect every utterance
 
@@ -63,14 +69,16 @@ INDIAN_VOICES: dict[str, str] = {
 }
 
 EDGE_TTS_VOICE = os.getenv("EDGE_TTS_VOICE", "en-IN-NeerjaNeural")
-EDGE_RATE = os.getenv("EDGE_TTS_RATE", "-4%")
-EDGE_PITCH = os.getenv("EDGE_TTS_PITCH", "+0Hz")
+EDGE_RATE = os.getenv("EDGE_RATE", "-4%")
+EDGE_PITCH = os.getenv("EDGE_PITCH", "+0Hz")
 EDGE_STREAMING = os.getenv("EDGE_STREAMING", "0") == "1"
 PREEMPTIVE = os.getenv("PREEMPTIVE", "0") == "1"
-TTS_PROVIDER = os.getenv("TTS_PROVIDER", "edge")  # "edge" or "sarvam"
+TTS_PROVIDER = os.getenv("TTS_PROVIDER", "fish" if os.getenv("FISH_API_KEY") else "edge")  # "fish", "edge", or "sarvam"
 STT_PROVIDER = os.getenv("STT_PROVIDER", "groq")  # "groq" or "sarvam"
 SARVAM_TTS_MODEL = os.getenv("SARVAM_TTS_MODEL", "bulbul:v3")
 SARVAM_SPEAKER = os.getenv("SARVAM_SPEAKER", "ritu")
+FISH_TTS_MODEL = os.getenv("FISH_TTS_MODEL", "s2.1-pro-free")
+FISH_VOICE_ID = os.getenv("FISH_VOICE_ID", "")
 EDGE_SAMPLE_RATE = 24000
 EDGE_NUM_CHANNELS = 1
 TTS_CACHE_MAX_CHARS = 300
@@ -252,6 +260,97 @@ class EdgeChunkedStream(tts.ChunkedStream):
         output_emitter.push(mp3)
         output_emitter.flush()
         logger.info(f"edge-tts done, {len(mp3)} bytes")
+
+
+# --- Fish Audio TTS (free tier model s2.1-pro-free) ----------------------------
+class FishTTS(tts.TTS):
+    """Fish Audio TTS adapter using s2.1-pro-free."""
+
+    def __init__(self, *, voice_id: str = FISH_VOICE_ID, model: str = FISH_TTS_MODEL) -> None:
+        super().__init__(
+            capabilities=tts.TTSCapabilities(streaming=False),
+            sample_rate=EDGE_SAMPLE_RATE,
+            num_channels=EDGE_NUM_CHANNELS,
+        )
+        self._voice_id = voice_id
+        self._model = model
+
+    def synthesize(
+        self,
+        text: str,
+        *,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    ) -> "FishChunkedStream":
+        return FishChunkedStream(
+            tts=self,
+            input_text=text,
+            voice_id=self._voice_id,
+            model=self._model,
+            conn_options=conn_options,
+        )
+
+
+class FishChunkedStream(tts.ChunkedStream):
+    def __init__(
+        self,
+        *,
+        tts: FishTTS,
+        input_text: str,
+        voice_id: str,
+        model: str,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    ) -> None:
+        super().__init__(tts=tts, input_text=input_text, conn_options=conn_options)
+        self._voice_id = voice_id
+        self._model = model
+
+    async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        cleaned = _clean_for_speech(self._input_text or "")
+        if not cleaned:
+            return
+
+        api_key = os.getenv("FISH_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError("FISH_API_KEY is not set")
+
+        payload: dict[str, Any] = {
+            "text": cleaned,
+            "format": "mp3",
+            "mp3_bitrate": 64,
+            "latency": "balanced",
+        }
+        if self._voice_id:
+            payload["reference_id"] = self._voice_id
+
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "model": self._model,
+        }
+
+        logger.info(f"fish-tts synth [{self._model} voice={self._voice_id or 'default'}]: {cleaned[:60]!r}")
+        async with aiohttp.ClientSession() as http:
+            async with http.post(
+                "https://api.fish.audio/v1/tts",
+                json=payload,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as resp:
+                resp.raise_for_status()
+                output_emitter.initialize(
+                    request_id=f"fish-tts-{id(self)}",
+                    sample_rate=EDGE_SAMPLE_RATE,
+                    num_channels=EDGE_NUM_CHANNELS,
+                    mime_type="audio/mp3",
+                )
+                got_audio = False
+                async for chunk in resp.content.iter_chunked(4096):
+                    if chunk:
+                        got_audio = True
+                        output_emitter.push(chunk)
+                if not got_audio:
+                    logger.warning("Fish TTS returned no audio bytes")
+                output_emitter.flush()
 
 
 # HINGLISH_LATIN=1: English words in Latin letters inside native-language text.
@@ -657,6 +756,11 @@ class SarvamRouterTTS(tts.TTS):
 
 
 def _make_tts():
+    if TTS_PROVIDER == "fish":
+        try:
+            return FishTTS(voice_id=FISH_VOICE_ID, model=FISH_TTS_MODEL)
+        except Exception as e:
+            logger.error(f"Fish TTS unavailable ({e!r}), falling back to edge-tts")
     if TTS_PROVIDER == "sarvam":
         try:
             return SarvamRouterTTS()
@@ -665,12 +769,29 @@ def _make_tts():
     return EdgeTTS()
 
 
-def _make_llm() -> groq.LLM:
+def _make_llm():
+    if LLM_PROVIDER == "gemini":
+        google_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+        if google_key:
+            try:
+                return openai.LLM.with_groq if False else _build_gemini_llm(google_key)
+            except Exception as e:
+                logger.error(f"Gemini LLM unavailable ({e!r}), falling back to Groq")
     # gpt-oss models "think" before answering; keep that short for phone latency.
     try:
         return groq.LLM(model=LLM_MODEL, reasoning_effort="low")
     except TypeError:
         return groq.LLM(model=LLM_MODEL)
+
+
+def _build_gemini_llm(api_key: str):
+    from livekit.plugins import openai as lk_openai
+
+    return lk_openai.LLM(
+        model=LLM_MODEL,
+        api_key=api_key,
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+    )
 
 
 # --- Smart Whisper STT: detect language, retry if the label is implausible -----
@@ -966,3 +1087,14 @@ if __name__ == "__main__":
             agent_name="outbound-caller",
         )
     )
+```[cite: 1]
+
+### Environment Variables to Set on `blitz.cloud`
+* `TTS_PROVIDER=fish`
+* `FISH_API_KEY=your_fish_audio_key`
+* `FISH_VOICE_ID=your_chosen_voice_id` *(optional—uses Fish Audio default if omitted)*[cite: 1]
+* `LLM_PROVIDER=gemini`
+* `GOOGLE_API_KEY=your_google_ai_studio_key`
+* `GEMINI_LLM_MODEL=gemini-2.5-flash` *(or leave `LLM_PROVIDER=groq` with `GROQ_API_KEY` if you want Groq instead)*[cite: 1]
+
+If you want to keep **Groq** for the LLM and only swap the voice to **Fish Audio**, just set `LLM_PROVIDER=groq` and `TTS_PROVIDER=fish` in your env variables[cite: 1].
