@@ -2,5 +2,6 @@ livekit>=1.0
 livekit-agents==1.9.0
 livekit-plugins-groq
 livekit-plugins-silero
+livekit-plugins-sarvam
 python-dotenv~=1.0
 edge-tts
