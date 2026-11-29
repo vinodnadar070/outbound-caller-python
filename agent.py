@@ -186,12 +186,13 @@ async def entrypoint(ctx: JobContext) -> None:
     session = AgentSession(
         vad=silero.VAD.load(),
         llm=google.beta.realtime.RealtimeModel(
-            model="gemini-2.5-flash-native-audio-preview-12-2025",
+            model="gemini-3.8-live",
             voice="Puck",
             temperature=0.7,
             api_key=google_api_key,
         ),
         min_endpointing_delay=0.3,
+    )
     )
 
     if phone_number:
