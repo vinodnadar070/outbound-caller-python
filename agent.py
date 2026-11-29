@@ -30,6 +30,8 @@ from livekit.agents import llm as lk_llm
 from livekit.agents import stt as lk_stt
 from livekit.plugins import groq, silero
 
+import db
+
 try:
     from livekit.agents import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions
 except ImportError:  # older/newer layouts
@@ -42,13 +44,10 @@ logger.setLevel(logging.INFO)
 outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
 
 # Models are env-configurable so you can swap without editing code.
-# llama-3.1-8b-instant and llama-3.3-70b-versatile were shut down by Groq on 2026-08-16.
 # Check https://console.groq.com/docs/models for the current list if this ever 404s.
 LLM_MODEL = os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b")
 STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3")
-# "hi" transcribes Hindi and Hinglish far better than auto-detect. English words
-# in Hindi speech still come out in Latin letters. Set STT_LANGUAGE=auto to detect.
-STT_LANGUAGE = os.getenv("STT_LANGUAGE", "auto")
+STT_LANGUAGE = os.getenv("STT_LANGUAGE", "auto")  # "auto" = detect every utterance
 
 INDIAN_VOICES: dict[str, str] = {
     "hi": "hi-IN-SwaraNeural",
@@ -60,22 +59,44 @@ INDIAN_VOICES: dict[str, str] = {
     "bn": "bn-IN-TanishaaNeural",
     "gu": "gu-IN-DhwaniNeural",
     "en-in": "en-IN-NeerjaNeural",
+    # Edge TTS has no Punjabi / Odia voices: use Sarvam for those.
 }
 
 EDGE_TTS_VOICE = os.getenv("EDGE_TTS_VOICE", "en-IN-NeerjaNeural")
 EDGE_RATE = os.getenv("EDGE_TTS_RATE", "-4%")
 EDGE_PITCH = os.getenv("EDGE_TTS_PITCH", "+0Hz")
-# Safe defaults: buffered TTS (like the original working version), no preemptive generation.
-# Set EDGE_STREAMING=1 / PREEMPTIVE=1 in env to try the faster modes once audio works.
 EDGE_STREAMING = os.getenv("EDGE_STREAMING", "0") == "1"
 PREEMPTIVE = os.getenv("PREEMPTIVE", "0") == "1"
-# Provider switches (set in blitz env). Defaults keep the free setup.
-TTS_PROVIDER = os.getenv("TTS_PROVIDER", "edge")    # "edge" or "sarvam"
-STT_PROVIDER = os.getenv("STT_PROVIDER", "groq")    # "groq" or "sarvam"
+TTS_PROVIDER = os.getenv("TTS_PROVIDER", "edge")  # "edge" or "sarvam"
+STT_PROVIDER = os.getenv("STT_PROVIDER", "groq")  # "groq" or "sarvam"
 SARVAM_TTS_MODEL = os.getenv("SARVAM_TTS_MODEL", "bulbul:v3")
-SARVAM_SPEAKER = os.getenv("SARVAM_SPEAKER", "ritu")  # check Sarvam's voice list
+SARVAM_SPEAKER = os.getenv("SARVAM_SPEAKER", "ritu")
 EDGE_SAMPLE_RATE = 24000
 EDGE_NUM_CHANNELS = 1
+TTS_CACHE_MAX_CHARS = 300
+
+# --- Language tables ---------------------------------------------------------
+# code -> (language name, script name)
+LANG_NAMES: dict[str, tuple[str, str]] = {
+    "en": ("English", "English"),
+    "hi": ("Hindi", "Devanagari"),
+    "mr": ("Marathi", "Devanagari"),
+    "ta": ("Tamil", "Tamil script"),
+    "te": ("Telugu", "Telugu script"),
+    "kn": ("Kannada", "Kannada script"),
+    "ml": ("Malayalam", "Malayalam script"),
+    "bn": ("Bengali", "Bengali script"),
+    "gu": ("Gujarati", "Gujarati script"),
+    "pa": ("Punjabi", "Gurmukhi script"),
+    "od": ("Odia", "Odia script"),
+}
+
+_LANG_NAME_TO_CODE = {
+    "english": "en", "hindi": "hi", "marathi": "mr", "tamil": "ta", "telugu": "te",
+    "kannada": "kn", "malayalam": "ml", "bengali": "bn", "gujarati": "gu",
+    "punjabi": "pa", "odia": "od", "oriya": "od",
+}
+_FALLBACK_LANG = os.getenv("STT_FALLBACK_LANGUAGE", "hi")
 
 # Script ranges -> language key
 _SCRIPTS: list[tuple[str, str]] = [
@@ -86,31 +107,45 @@ _SCRIPTS: list[tuple[str, str]] = [
     (r"[\u0D00-\u0D7F]", "ml"),
     (r"[\u0980-\u09FF]", "bn"),
     (r"[\u0A80-\u0AFF]", "gu"),
+    (r"[\u0A00-\u0A7F]", "pa"),
+    (r"[\u0B00-\u0B7F]", "od"),
 ]
 
-# Rough Marathi markers: "ळ" and very common Marathi-only words.
 _MARATHI_HINTS = re.compile(r"ळ|आहे|आहात|तुम्ही|नमस्कार|काय|करू|होईल|सांगा")
 
+_SARVAM_LANG = {
+    "hi": "hi-IN", "mr": "mr-IN", "ta": "ta-IN", "te": "te-IN", "kn": "kn-IN",
+    "ml": "ml-IN", "bn": "bn-IN", "gu": "gu-IN", "pa": "pa-IN", "od": "od-IN",
+}
 
-def _select_indian_voice(text: str, default_voice: str = EDGE_TTS_VOICE) -> str:
-    """Pick the voice by the dominant Indic script in the text."""
+
+def _dominant_script(text: str) -> str | None:
+    """Language key of the dominant Indic script in the text, or None for English/Latin."""
     counts: dict[str, int] = {}
     for pattern, lang in _SCRIPTS:
         n = len(re.findall(pattern, text))
         if n:
             counts[lang] = n
     if not counts:
-        return default_voice
-
+        return None
     lang = max(counts, key=counts.get)
     latin = len(re.findall(r"[A-Za-z]", text))
-    # Mostly English with a stray Indic word -> keep the English voice.
-    if counts[lang] < latin * 0.3:
-        return default_voice
-
+    # Mostly English with a stray Indic word -> treat as English.
+    if counts[lang] < latin * 0.15:
+        return None
     if lang == "hi" and _MARATHI_HINTS.search(text):
-        return INDIAN_VOICES["mr"]
-    return INDIAN_VOICES[lang]
+        return "mr"
+    return lang
+
+
+def _select_indian_voice(text: str, default_voice: str = EDGE_TTS_VOICE) -> str:
+    lang = _dominant_script(text)
+    return INDIAN_VOICES.get(lang, default_voice) if lang else default_voice
+
+
+def _sarvam_lang_for(text: str) -> str:
+    lang = _dominant_script(text)
+    return _SARVAM_LANG.get(lang, "en-IN") if lang else "en-IN"
 
 
 def _clean_for_speech(text: str) -> str:
@@ -119,8 +154,9 @@ def _clean_for_speech(text: str) -> str:
     return text.strip()
 
 
+# --- Edge TTS ------------------------------------------------------------------
 class EdgeTTS(tts.TTS):
-    """edge-tts adapter that streams audio as it is synthesized."""
+    """edge-tts adapter with a SQLite audio cache for repeated lines."""
 
     def __init__(self, *, voice: str = EDGE_TTS_VOICE) -> None:
         super().__init__(
@@ -161,12 +197,9 @@ class EdgeChunkedStream(tts.ChunkedStream):
         if not cleaned:
             return
 
-        communicate = edge_tts.Communicate(
-            cleaned,
-            _select_indian_voice(cleaned, self._voice),
-            rate=EDGE_RATE,
-        )
-        logger.info(f"edge-tts synth: {cleaned[:60]!r}")
+        voice = _select_indian_voice(cleaned, self._voice)
+        communicate = edge_tts.Communicate(cleaned, voice, rate=EDGE_RATE)
+        logger.info(f"edge-tts synth [{voice}]: {cleaned[:60]!r}")
 
         if EDGE_STREAMING:
             output_emitter.initialize(
@@ -185,14 +218,30 @@ class EdgeChunkedStream(tts.ChunkedStream):
             output_emitter.flush()
             return
 
-        mp3_buf = bytearray()
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                mp3_buf.extend(chunk["data"])
+        # Buffered path with cache
+        key = db.tts_key(voice + EDGE_RATE, cleaned)
+        mp3: bytes | None = None
+        try:
+            mp3 = await asyncio.to_thread(db.tts_get, key)
+        except Exception as e:
+            logger.warning(f"tts cache read failed: {e!r}")
 
-        if not mp3_buf:
-            logger.warning("Edge TTS returned no audio bytes; skipping segment")
-            return
+        if mp3 is None:
+            mp3_buf = bytearray()
+            async for chunk in communicate.stream():
+                if chunk["type"] == "audio":
+                    mp3_buf.extend(chunk["data"])
+            if not mp3_buf:
+                logger.warning("Edge TTS returned no audio bytes; skipping segment")
+                return
+            mp3 = bytes(mp3_buf)
+            if len(cleaned) < TTS_CACHE_MAX_CHARS:
+                try:
+                    await asyncio.to_thread(db.tts_put, key, mp3)
+                except Exception as e:
+                    logger.warning(f"tts cache write failed: {e!r}")
+        else:
+            logger.info("tts cache hit")
 
         output_emitter.initialize(
             request_id=f"edge-tts-{id(self)}",
@@ -200,14 +249,13 @@ class EdgeChunkedStream(tts.ChunkedStream):
             num_channels=EDGE_NUM_CHANNELS,
             mime_type="audio/mp3",
         )
-        output_emitter.push(bytes(mp3_buf))
+        output_emitter.push(mp3)
         output_emitter.flush()
-        logger.info(f"edge-tts done, {len(mp3_buf)} bytes")
+        logger.info(f"edge-tts done, {len(mp3)} bytes")
 
 
-# HINGLISH_LATIN=1: English words in Latin letters inside Hindi text (most natural to read).
-# HINGLISH_LATIN=0: English words spelled in Devanagari/Tamil script, which some
-# voices pronounce more smoothly. Flip this if the voice stumbles on English words.
+# HINGLISH_LATIN=1: English words in Latin letters inside native-language text.
+# HINGLISH_LATIN=0: English words spelled in the native script.
 if os.getenv("HINGLISH_LATIN", "1") == "1":
     _SCRIPT_RULE = "Write those English words in normal English letters inside the sentence."
 else:
@@ -221,7 +269,7 @@ def _today_ist() -> str:
     return datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%A, %d %B %Y, %I:%M %p IST")
 
 
-# --- Whisper hallucination filter -------------------------------------------
+# --- Whisper hallucination filter ---------------------------------------------
 _JUNK_PHRASES = (
     "amara.org", "subtitles by", "subtitled by", "thanks for watching",
     "thank you for watching", "please subscribe", "like and subscribe",
@@ -274,7 +322,9 @@ class OutboundCaller(Agent):
         prospect_name: str,
         company_name: str,
         dial_info: dict[str, Any],
+        memory: str = "",
     ):
+        memory_text = memory or "none"
         super().__init__(
             instructions=f"""
 You are Neha, a warm, relaxed, genuinely friendly woman calling from VNS Creatives
@@ -305,23 +355,28 @@ ABOUT VNS CREATIVES (use these facts to answer questions directly):
   texture the product, lighting and animation, rendering, finishing and delivery.
 
 LANGUAGE:
-- Reply in the caller's language, and talk like a normal young woman from Mumbai on
-  the phone. Mix English into Hindi, Marathi and Tamil exactly the way people really
-  do. If the English word is the one people actually say (product, video, call,
-  launch, brand, marketing, budget, time, WhatsApp, email, portfolio, animation, ad,
-  team, plan, ok, sure, actually, basically), use it as it is. {_SCRIPT_RULE}
+- Start every call in English. Switch only when the caller speaks another Indian
+  language, and switch back if they return to English. Each turn you will get a
+  system note saying which language the caller is using. Follow it.
+- If the caller speaks English, reply in plain, relaxed Indian English.
+- If the caller speaks Hindi, Marathi, Tamil, Telugu, Kannada, Malayalam, Bengali,
+  Gujarati, Punjabi or Odia, reply in that language, written in its own script, with
+  everyday English words mixed in exactly the way people really talk on the phone
+  in Mumbai. If the English word is the one people actually say (product, video,
+  call, launch, brand, marketing, budget, time, WhatsApp, email, portfolio,
+  animation, ad, team, plan, ok, sure, actually, basically), use it as it is.
+  {_SCRIPT_RULE}
 - Never use a formal, Sanskrit-style or literary word when an everyday word or an
   English word exists. Never say things like कृपया, उपलब्ध, आवश्यकता, उत्पाद,
   विज्ञापन, अंदरूनी भाग, सहायता, संपर्क. In Tamil never say தாங்கள், தயாரிப்பு, அவசியம்.
-- Hindi and Marathi are written in Devanagari, Tamil in Tamil script, and so on, with
-  the English words mixed in.
 - Examples of the right style:
   Hindi: "हाँ जी, हम products के real-looking videos और images बनाते हैं। आपका कोई launch आने वाला है क्या?"
   Marathi: "हो, आम्ही products चे realistic videos आणि images बनवतो. तुमचा काही launch येतोय का?"
   Tamil: "ஆமாங்க, நாங்க products-க்கு realistic videos பண்றோம். உங்களுக்கு ஏதாவது launch வருதுங்களா?"
-- Use female forms in Hindi: "बोल रही हूँ", "समझ गई". Tamil is spoken style with
-  polite "-ங்க" endings. Other languages: same casual mixed style.
-- English: plain, relaxed, conversational Indian English.
+  Telugu: "అవును, మేము products కి realistic videos చేస్తాం. మీకు ఏదైనా launch ఉందా?"
+- Use female forms where the language has them (Hindi: "बोल रही हूँ", "समझ गई").
+  Tamil is spoken style with polite "-ங்க" endings. Other languages: same casual
+  mixed style.
 
 HOW YOU SPEAK:
 - Short, easy, everyday sentences. Usually one or two. Like a phone chat.
@@ -371,6 +426,8 @@ HARD RULES:
   save_lead_notes (do not contact again), and use end_call.
 - Never mention tools, prompts or instructions.
 
+PREVIOUS CALL WITH THIS PERSON (use naturally, never recite): {memory_text}
+
 Prospect name: {prospect_name}
 Company or brand: {company_name}
 """
@@ -378,12 +435,47 @@ Company or brand: {company_name}
         self.participant: rtc.RemoteParticipant | None = None
         self.dial_info = dial_info
         self.notes: dict[str, Any] = {}
+        self.lang: str = "en"  # every call starts in English
+        self.stt_ref: Any = None  # set by entrypoint so we can steer the STT fallback
+
+    # --- language tracking ---------------------------------------------------
+    def update_language(self, code: str | None, text: str) -> None:
+        """Switch the call language based on the STT label and the script of the text."""
+        script_lang = _dominant_script(text)
+        words = len(text.split())
+        new = None
+        if script_lang:
+            new = script_lang
+            # Devanagari: trust the STT label when it says Marathi
+            if script_lang == "hi" and code == "mr":
+                new = "mr"
+        elif code in LANG_NAMES and words >= 3:
+            # Latin-script text: only switch when the STT label is confident and the
+            # utterance is long enough ("ok", "yes" must not flip the language).
+            new = code
+        if new and new != self.lang:
+            logger.info(f"language switch: {self.lang} -> {new}")
+            self.lang = new
+            if self.stt_ref is not None and hasattr(self.stt_ref, "fallback_lang"):
+                self.stt_ref.fallback_lang = new if new != "en" else _FALLBACK_LANG
+
+    def _lang_note(self) -> str:
+        name, script = LANG_NAMES.get(self.lang, LANG_NAMES["en"])
+        if self.lang == "en":
+            return "The caller is speaking English. Reply in plain, relaxed Indian English."
+        return (
+            f"The caller is speaking {name}. Reply in {name} ({script}) with everyday "
+            f"English words mixed in, the way people really talk. Never reply in English only."
+        )
 
     async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
         text = (getattr(new_message, "text_content", None) or "").strip()
         if _is_junk_transcript(text):
             logger.info(f"ignoring junk transcript: {text!r}")
             raise StopResponse()
+        # Backstop in case the transcription event was missed
+        self.update_language(None, text)
+        turn_ctx.add_message(role="system", content=self._lang_note())
 
     def set_participant(self, participant: rtc.RemoteParticipant) -> None:
         self.participant = participant
@@ -528,27 +620,10 @@ STT_PROMPT = (
     "Phone call in English, Hindi, Marathi, Tamil or Hinglish. "
     "नमस्ते, हाँ, नहीं, ठीक है. வணக்கம். 3D animation, CGI, video, VNS Creatives."
 )
-
-
 USE_STT_PROMPT = os.getenv("STT_USE_PROMPT", "0") == "1"  # off: Whisper can echo the prompt back
 
 
-# --- Sarvam (natural Indian voices) --------------------------------------------
-_SARVAM_LANG = {
-    "hi": "hi-IN", "mr": "mr-IN", "ta": "ta-IN", "te": "te-IN", "kn": "kn-IN",
-    "ml": "ml-IN", "bn": "bn-IN", "gu": "gu-IN",
-}
-
-
-def _sarvam_lang_for(text: str) -> str:
-    """Same script logic as the edge voice picker, mapped to Sarvam language codes."""
-    voice = _select_indian_voice(text, default_voice="en-in")
-    for key, name in INDIAN_VOICES.items():
-        if name == voice and key in _SARVAM_LANG:
-            return _SARVAM_LANG[key]
-    return "en-IN"
-
-
+# --- Sarvam (natural Indian voices, all Indian languages) ----------------------
 class SarvamRouterTTS(tts.TTS):
     """Wraps sarvam.TTS and switches its language to match each reply's script."""
 
@@ -598,24 +673,19 @@ def _make_llm() -> groq.LLM:
         return groq.LLM(model=LLM_MODEL)
 
 
-# --- Smart Whisper STT: detect language, retry as Hindi if it is implausible ---
-_LANG_NAME_TO_CODE = {
-    "english": "en", "hindi": "hi", "marathi": "mr", "tamil": "ta", "telugu": "te",
-    "kannada": "kn", "malayalam": "ml", "bengali": "bn", "gujarati": "gu",
-}
-_FALLBACK_LANG = os.getenv("STT_FALLBACK_LANGUAGE", "hi")
-
-
+# --- Smart Whisper STT: detect language, retry if the label is implausible -----
 class SmartWhisperSTT(lk_stt.STT):
-    """Groq Whisper with language auto-detect. If the detected language is not one
-    we expect on these calls (Whisper often mislabels Hindi as Urdu, Korean, Malay...),
-    the same audio is re-transcribed with the fallback language."""
+    """Groq Whisper with per-utterance language auto-detect. If the detected language
+    is not one we expect (Whisper often mislabels Hindi as Urdu, Korean, Malay...),
+    the same audio is re-transcribed in `fallback_lang`, which follows the language
+    the caller has been using so far."""
 
     def __init__(self, *, model: str) -> None:
         super().__init__(
             capabilities=lk_stt.STTCapabilities(streaming=False, interim_results=False)
         )
         self._model = model
+        self.fallback_lang = _FALLBACK_LANG
         self._client = openai.AsyncClient(
             base_url="https://api.groq.com/openai/v1",
             api_key=os.environ["GROQ_API_KEY"],
@@ -639,10 +709,11 @@ class SmartWhisperSTT(lk_stt.STT):
         text = (resp.text or "").strip()
 
         if code is None and text:
-            logger.info(f"STT detected {detected!r} (unexpected), retrying as {_FALLBACK_LANG}")
-            resp = await self._transcribe(wav, _FALLBACK_LANG)
+            fb = self.fallback_lang
+            logger.info(f"STT detected {detected!r} (unexpected), retrying as {fb}")
+            resp = await self._transcribe(wav, fb)
             text = (resp.text or "").strip()
-            code = _FALLBACK_LANG
+            code = fb
         logger.info(f"STT language={code or detected} text={text!r}")
 
         return lk_stt.SpeechEvent(
@@ -704,11 +775,17 @@ async def _webhook_selftest() -> None:
     if not url:
         logger.warning("LEAD_WEBHOOK_URL is NOT set, call records will only go to calls.jsonl")
         return
+    if "/macros/s/" not in url or not url.rstrip("/").endswith("/exec"):
+        logger.error(
+            "LEAD_WEBHOOK_URL does not look like an Apps Script Web App URL "
+            "(expected https://script.google.com/macros/s/<deployment id>/exec). "
+            "A script ID will not work."
+        )
     try:
         import aiohttp
 
         async with aiohttp.ClientSession() as http:
-            async with http.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            async with http.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                 body = (await resp.text())[:100].replace("\n", " ")
                 logger.info(f"webhook check: status {resp.status}, body {body!r}")
     except Exception as e:
@@ -716,11 +793,11 @@ async def _webhook_selftest() -> None:
 
 
 async def _save_call_record(agent: OutboundCaller, session: AgentSession, ctx: JobContext) -> None:
-    """Write a record of the call: local file, plus optional webhook for durable storage."""
+    """Write a record of the call: SQLite, local file, and the Google Sheet webhook."""
     try:
         transcript = []
         for item in session.history.items:
-            if getattr(item, "type", None) == "message":
+            if getattr(item, "type", None) == "message" and item.role in ("user", "assistant"):
                 transcript.append(
                     {"role": item.role, "text": (item.text_content or "").strip()}
                 )
@@ -730,12 +807,18 @@ async def _save_call_record(agent: OutboundCaller, session: AgentSession, ctx: J
             "phone": agent.dial_info.get("phone_number"),
             "name": agent.dial_info.get("name"),
             "company": agent.dial_info.get("company"),
+            "language": agent.lang,
             "notes": agent.notes,
             "transcript": transcript,
         }
     except Exception as e:
         logger.error(f"could not build call record: {e!r}")
         return
+
+    try:
+        await asyncio.to_thread(db.save_call, record)
+    except Exception as e:
+        logger.error(f"could not save call to SQLite: {e!r}")
 
     try:
         with open(os.getenv("CALL_LOG_PATH", "calls.jsonl"), "a", encoding="utf-8") as f:
@@ -748,11 +831,14 @@ async def _save_call_record(agent: OutboundCaller, session: AgentSession, ctx: J
         try:
             import aiohttp
 
+            payload = {**record, "secret": os.getenv("LEAD_WEBHOOK_SECRET", "")}
             async with aiohttp.ClientSession() as http:
+                # Apps Script answers POSTs with a redirect; aiohttp follows it. Cold starts are slow.
                 async with http.post(
-                    url, json=record, timeout=aiohttp.ClientTimeout(total=10)
+                    url, json=payload, timeout=aiohttp.ClientTimeout(total=25)
                 ) as resp:
-                    logger.info(f"lead webhook status {resp.status}")
+                    body = (await resp.text())[:200].replace("\n", " ")
+                    logger.info(f"lead webhook status {resp.status}: {body}")
         except Exception as e:
             logger.error(f"lead webhook failed: {e!r}")
     logger.info(f"call record saved, {len(transcript)} messages, notes={agent.notes}")
@@ -762,18 +848,30 @@ async def entrypoint(ctx: JobContext):
     logger.info(f"connecting to room {ctx.room.name}")
     await ctx.connect()
 
+    db.init_db()
+
     dial_info = _parse_metadata(ctx.job.metadata)
     phone_number = dial_info.get("phone_number")
+
+    try:
+        memory = await asyncio.to_thread(db.last_call_summary, phone_number)
+    except Exception as e:
+        logger.warning(f"could not load call memory: {e!r}")
+        memory = ""
 
     agent = OutboundCaller(
         prospect_name=dial_info.get("name", "there"),
         company_name=dial_info.get("company", "your company"),
         dial_info=dial_info,
+        memory=memory,
     )
 
     asyncio.create_task(_webhook_selftest())
     llm_inst = _make_llm()
     asyncio.create_task(_llm_selftest(llm_inst))
+
+    stt_inst = _make_stt()
+    agent.stt_ref = stt_inst
 
     session = AgentSession(
         vad=silero.VAD.load(
@@ -781,13 +879,12 @@ async def entrypoint(ctx: JobContext):
             min_speech_duration=0.2,
             activation_threshold=0.65,
         ),
-        stt=_make_stt(),
+        stt=stt_inst,
         llm=llm_inst,
         tts=_make_tts(),
         min_endpointing_delay=0.3,
         preemptive_generation=PREEMPTIVE,
     )
-
 
     @session.on("error")
     def _on_error(ev):
@@ -796,6 +893,10 @@ async def entrypoint(ctx: JobContext):
     @session.on("user_input_transcribed")
     def _on_heard(ev):
         logger.info(f"heard [{ev.language}] final={ev.is_final}: {ev.transcript}")
+        if not ev.is_final:
+            return
+        code = (ev.language or "").split("-")[0].lower()
+        agent.update_language(code, ev.transcript or "")
 
     @session.on("metrics_collected")
     def _on_metrics(ev):
@@ -815,12 +916,6 @@ async def entrypoint(ctx: JobContext):
             room=ctx.room,
             room_input_options=RoomInputOptions(),
         )
-    )
-
-    greeting = (
-        "Greet the prospect, say you are Neha from VNS Creatives, confirm "
-        "you are speaking with them by name, and ask if it is a good time "
-        "for a short call. Keep it to two short sentences."
     )
 
     try:
@@ -847,7 +942,7 @@ async def entrypoint(ctx: JobContext):
         logger.info(f"participant joined: {participant.identity}")
         agent.set_participant(participant)
 
-        # Fixed opening line, spoken straight through TTS (no LLM needed).
+        # Fixed English opening line (cached TTS after the first call).
         name = dial_info.get("name")
         opener = (
             f"Hello, am I speaking with {name}? " if name else "Hello! "
