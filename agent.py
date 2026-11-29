@@ -1,15 +1,3 @@
-from livekit.agents import (
-    Agent,
-    AgentSession,
-    JobContext,
-    RoomInputOptions,
-    RunContext,
-    WorkerOptions,
-    cli,
-    function_tool,
-    get_job_context,
-    tts,
-)
 from __future__ import annotations
 
 import asyncio
@@ -27,7 +15,6 @@ from livekit import api, rtc
 from livekit.agents import (
     Agent,
     AgentSession,
-    AudioBufferCollector,
     JobContext,
     RoomInputOptions,
     RunContext,
@@ -37,6 +24,7 @@ from livekit.agents import (
     get_job_context,
     tts,
 )
+from livekit.plugins import groq, silero
 from livekit.plugins import groq, silero
 
 load_dotenv(dotenv_path=".env.local")
