@@ -57,6 +57,10 @@ INDIAN_VOICES: dict[str, str] = {
 EDGE_TTS_VOICE = os.getenv("EDGE_TTS_VOICE", "en-IN-NeerjaNeural")
 EDGE_RATE = os.getenv("EDGE_TTS_RATE", "-4%")
 EDGE_PITCH = os.getenv("EDGE_TTS_PITCH", "+0Hz")
+# Safe defaults: buffered TTS (like the original working version), no preemptive generation.
+# Set EDGE_STREAMING=1 / PREEMPTIVE=1 in env to try the faster modes once audio works.
+EDGE_STREAMING = os.getenv("EDGE_STREAMING", "0") == "1"
+PREEMPTIVE = os.getenv("PREEMPTIVE", "0") == "1"
 EDGE_SAMPLE_RATE = 24000
 EDGE_NUM_CHANNELS = 1
 
@@ -148,25 +152,44 @@ class EdgeChunkedStream(tts.ChunkedStream):
             cleaned,
             _select_indian_voice(cleaned, self._voice),
             rate=EDGE_RATE,
-            pitch=EDGE_PITCH,
         )
+        logger.info(f"edge-tts synth: {cleaned[:60]!r}")
 
-        # Initialize first, then push chunks as they arrive: playback starts
-        # after the first chunk instead of after the whole sentence.
+        if EDGE_STREAMING:
+            output_emitter.initialize(
+                request_id=f"edge-tts-{id(self)}",
+                sample_rate=EDGE_SAMPLE_RATE,
+                num_channels=EDGE_NUM_CHANNELS,
+                mime_type="audio/mp3",
+            )
+            got_audio = False
+            async for chunk in communicate.stream():
+                if chunk["type"] == "audio":
+                    got_audio = True
+                    output_emitter.push(chunk["data"])
+            if not got_audio:
+                logger.warning("Edge TTS returned no audio bytes")
+            output_emitter.flush()
+            return
+
+        mp3_buf = bytearray()
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                mp3_buf.extend(chunk["data"])
+
+        if not mp3_buf:
+            logger.warning("Edge TTS returned no audio bytes; skipping segment")
+            return
+
         output_emitter.initialize(
             request_id=f"edge-tts-{id(self)}",
             sample_rate=EDGE_SAMPLE_RATE,
             num_channels=EDGE_NUM_CHANNELS,
             mime_type="audio/mp3",
         )
-        got_audio = False
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                got_audio = True
-                output_emitter.push(chunk["data"])
-        if not got_audio:
-            logger.warning("Edge TTS returned no audio bytes")
+        output_emitter.push(bytes(mp3_buf))
         output_emitter.flush()
+        logger.info(f"edge-tts done, {len(mp3_buf)} bytes")
 
 
 def _today_ist() -> str:
@@ -393,7 +416,7 @@ async def entrypoint(ctx: JobContext):
         llm=groq.LLM(model=LLM_MODEL),
         tts=EdgeTTS(),
         min_endpointing_delay=0.3,
-        preemptive_generation=True,
+        preemptive_generation=PREEMPTIVE,
     )
 
 
