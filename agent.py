@@ -341,12 +341,23 @@ Company or brand: {company_name}
         await self.hangup()
 
 
+def _parse_metadata(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        logger.warning(f"job metadata is not valid JSON: {raw!r}")
+        return {}
+
+
 async def entrypoint(ctx: JobContext):
     logger.info(f"connecting to room {ctx.room.name}")
     await ctx.connect()
 
-    dial_info = json.loads(ctx.job.metadata)
-    phone_number = dial_info["phone_number"]
+    dial_info = _parse_metadata(ctx.job.metadata)
+    phone_number = dial_info.get("phone_number")
 
     agent = OutboundCaller(
         prospect_name=dial_info.get("name", "there"),
@@ -356,13 +367,11 @@ async def entrypoint(ctx: JobContext):
 
     session = AgentSession(
         vad=silero.VAD.load(min_silence_duration=0.3),
-        # detect_language lets Whisper pick the language per utterance.
-        # If your groq plugin version lacks this argument, remove it.
         stt=groq.STT(model=STT_MODEL, detect_language=True),
         llm=groq.LLM(model=LLM_MODEL),
         tts=EdgeTTS(),
         min_endpointing_delay=0.3,
-        preemptive_generation=True,  # remove if your livekit-agents is older
+        preemptive_generation=True,
     )
 
     session_started = asyncio.create_task(
@@ -373,30 +382,35 @@ async def entrypoint(ctx: JobContext):
         )
     )
 
-    try:
-        await ctx.api.sip.create_sip_participant(
-            api.CreateSIPParticipantRequest(
-                room_name=ctx.room.name,
-                sip_trunk_id=outbound_trunk_id,
-                sip_call_to=phone_number,
-                participant_identity=phone_number,
-                wait_until_answered=True,
-            )
-        )
+    greeting = (
+        "Greet the prospect, say you are Neha from VNS Creatives, confirm "
+        "you are speaking with them by name, and ask if it is a good time "
+        "for a short call. Keep it to two short sentences."
+    )
 
-        await session_started
-        participant = await ctx.wait_for_participant(identity=phone_number)
+    try:
+        if phone_number:
+            # Real outbound call
+            await ctx.api.sip.create_sip_participant(
+                api.CreateSIPParticipantRequest(
+                    room_name=ctx.room.name,
+                    sip_trunk_id=outbound_trunk_id,
+                    sip_call_to=phone_number,
+                    participant_identity=phone_number,
+                    wait_until_answered=True,
+                )
+            )
+            await session_started
+            participant = await ctx.wait_for_participant(identity=phone_number)
+        else:
+            # Test mode: no number given, talk to whoever joins the room
+            logger.warning("no phone_number in metadata, running in test mode")
+            await session_started
+            participant = await ctx.wait_for_participant()
+
         logger.info(f"participant joined: {participant.identity}")
         agent.set_participant(participant)
-
-        # Speak first once the prospect picks up.
-        session.generate_reply(
-            instructions=(
-                "Greet the prospect, say you are Neha from VNS Creatives, confirm "
-                "you are speaking with them by name, and ask if it is a good time "
-                "for a short call. Keep it to two short sentences."
-            )
-        )
+        session.generate_reply(instructions=greeting)
     except api.TwirpError as e:
         logger.error(
             f"error creating SIP participant: {e.message}, "
