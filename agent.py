@@ -76,7 +76,11 @@ class EdgeChunkedStream(tts.ChunkedStream):
         if not cleaned:
             return
 
-        communicate = edge_tts.Communicate(cleaned, self._voice)
+        communicate = edge_tts.Communicate(
+            cleaned,
+            self._voice,
+            rate="-3%",
+        )
         mp3_buf = bytearray()
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
