@@ -38,8 +38,9 @@ logger.setLevel(logging.INFO)
 outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
 
 # Models are env-configurable so you can swap without editing code.
-# If the 8B model fumbles tool calls (end_call / transfer_call), use llama-3.3-70b-versatile.
-LLM_MODEL = os.getenv("GROQ_LLM_MODEL", "llama-3.1-8b-instant")
+# llama-3.1-8b-instant and llama-3.3-70b-versatile were shut down by Groq on 2026-08-16.
+# Check https://console.groq.com/docs/models for the current list if this ever 404s.
+LLM_MODEL = os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b")
 STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3")
 # "hi" transcribes Hindi and Hinglish far better than auto-detect. English words
 # in Hindi speech still come out in Latin letters. Set STT_LANGUAGE=auto to detect.
@@ -377,9 +378,22 @@ STT_PROMPT = (
 )
 
 
+USE_STT_PROMPT = os.getenv("STT_USE_PROMPT", "0") == "1"  # off: Whisper can echo the prompt back
+
+
+def _make_llm() -> groq.LLM:
+    # gpt-oss models "think" before answering; keep that short for phone latency.
+    try:
+        return groq.LLM(model=LLM_MODEL, reasoning_effort="low")
+    except TypeError:
+        return groq.LLM(model=LLM_MODEL)
+
+
 def _make_stt() -> groq.STT:
     if STT_LANGUAGE.lower() != "auto":
         return groq.STT(model=STT_MODEL, language=STT_LANGUAGE)
+    if not USE_STT_PROMPT:
+        return groq.STT(model=STT_MODEL, detect_language=True)
     try:
         return groq.STT(model=STT_MODEL, detect_language=True, prompt=STT_PROMPT)
     except TypeError:
@@ -427,7 +441,7 @@ async def entrypoint(ctx: JobContext):
     session = AgentSession(
         vad=silero.VAD.load(min_silence_duration=0.3),
         stt=_make_stt(),
-        llm=groq.LLM(model=LLM_MODEL),
+        llm=_make_llm(),
         tts=EdgeTTS(),
         min_endpointing_delay=0.3,
         preemptive_generation=PREEMPTIVE,
