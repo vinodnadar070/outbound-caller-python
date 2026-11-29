@@ -46,12 +46,7 @@ outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
 
 # Models are env-configurable so you can swap without editing code.
 # Check https://console.groq.com/docs/models for the current list if this ever 404s.
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "groq").lower()  # "groq" or "gemini"
-LLM_MODEL = (
-    os.getenv("GEMINI_LLM_MODEL", "gemini-2.5-flash")
-    if LLM_PROVIDER == "gemini"
-    else os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b")
-)
+LLM_MODEL = os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b")
 STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3")
 STT_LANGUAGE = os.getenv("STT_LANGUAGE", "auto")  # "auto" = detect every utterance
 
@@ -69,8 +64,8 @@ INDIAN_VOICES: dict[str, str] = {
 }
 
 EDGE_TTS_VOICE = os.getenv("EDGE_TTS_VOICE", "en-IN-NeerjaNeural")
-EDGE_RATE = os.getenv("EDGE_RATE", os.getenv("EDGE_TTS_RATE", "-4%"))
-EDGE_PITCH = os.getenv("EDGE_PITCH", os.getenv("EDGE_TTS_PITCH", "+0Hz"))
+EDGE_RATE = os.getenv("EDGE_TTS_RATE", "-4%")
+EDGE_PITCH = os.getenv("EDGE_TTS_PITCH", "+0Hz")
 EDGE_STREAMING = os.getenv("EDGE_STREAMING", "0") == "1"
 PREEMPTIVE = os.getenv("PREEMPTIVE", "0") == "1"
 TTS_PROVIDER = os.getenv("TTS_PROVIDER", "edge")  # "edge", "sarvam" or "fish"
@@ -264,7 +259,7 @@ class EdgeChunkedStream(tts.ChunkedStream):
 
 # --- Fish Audio TTS -------------------------------------------------------------
 class FishTTS(tts.TTS):
-    """Fish Audio TTS adapter."""
+    """Fish Audio TTS adapter (buffered, MP3)."""
 
     def __init__(self, *, voice_id: str = FISH_VOICE_ID, model: str = FISH_TTS_MODEL) -> None:
         if not os.getenv("FISH_API_KEY", "").strip():
@@ -311,7 +306,6 @@ class FishChunkedStream(tts.ChunkedStream):
         if not cleaned:
             return
 
-        api_key = os.getenv("FISH_API_KEY", "").strip()
         payload: dict[str, Any] = {
             "text": cleaned,
             "format": "mp3",
@@ -323,12 +317,13 @@ class FishChunkedStream(tts.ChunkedStream):
             payload["reference_id"] = self._voice_id
 
         headers = {
-            "Authorization": f"Bearer {api_key}",
+            "Authorization": f"Bearer {os.getenv('FISH_API_KEY', '').strip()}",
             "Content-Type": "application/json",
             "model": self._model,
         }
 
         logger.info(f"fish-tts synth [{self._model}]: {cleaned[:60]!r}")
+        audio = bytearray()
         async with aiohttp.ClientSession() as http:
             async with http.post(
                 "https://api.fish.audio/v1/tts",
@@ -336,21 +331,26 @@ class FishChunkedStream(tts.ChunkedStream):
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=20),
             ) as resp:
-                resp.raise_for_status()
-                output_emitter.initialize(
-                    request_id=f"fish-tts-{id(self)}",
-                    sample_rate=EDGE_SAMPLE_RATE,
-                    num_channels=EDGE_NUM_CHANNELS,
-                    mime_type="audio/mp3",
-                )
-                got_audio = False
+                if resp.status != 200:
+                    body = (await resp.text())[:200]
+                    raise RuntimeError(f"Fish TTS HTTP {resp.status}: {body}")
                 async for chunk in resp.content.iter_chunked(4096):
-                    if chunk:
-                        got_audio = True
-                        output_emitter.push(chunk)
-                if not got_audio:
-                    logger.warning("Fish TTS returned no audio bytes")
-                output_emitter.flush()
+                    audio.extend(chunk)
+
+        if not audio:
+            raise RuntimeError("Fish TTS returned no audio bytes")
+
+        # Only start the emitter once we know the audio is good, so the
+        # fallback voice can take over cleanly if Fish fails.
+        output_emitter.initialize(
+            request_id=f"fish-tts-{id(self)}",
+            sample_rate=EDGE_SAMPLE_RATE,
+            num_channels=EDGE_NUM_CHANNELS,
+            mime_type="audio/mp3",
+        )
+        output_emitter.push(bytes(audio))
+        output_emitter.flush()
+        logger.info(f"fish-tts done, {len(audio)} bytes")
 
 
 # HINGLISH_LATIN=1: English words in Latin letters inside native-language text.
@@ -758,7 +758,8 @@ class SarvamRouterTTS(tts.TTS):
 def _make_tts():
     if TTS_PROVIDER == "fish":
         try:
-            return FishTTS()
+            # If Fish errors or times out mid-call, Edge speaks instead of silence.
+            return tts.FallbackAdapter([FishTTS(), EdgeTTS()])
         except Exception as e:
             logger.error(f"Fish TTS unavailable ({e!r}), falling back to edge-tts")
     if TTS_PROVIDER == "sarvam":
@@ -769,30 +770,12 @@ def _make_tts():
     return EdgeTTS()
 
 
-def _build_gemini_llm(api_key: str):
-    from livekit.plugins import openai as lk_openai
-
-    return lk_openai.LLM(
-        model=LLM_MODEL,
-        api_key=api_key,
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-    )
-
-
-def _make_llm():
-    if LLM_PROVIDER == "gemini":
-        google_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-        if google_key:
-            try:
-                return _build_gemini_llm(google_key)
-            except Exception as e:
-                logger.error(f"Gemini LLM unavailable ({e!r}), falling back to Groq")
-    groq_model = os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b")
+def _make_llm() -> groq.LLM:
     # gpt-oss models "think" before answering; keep that short for phone latency.
     try:
-        return groq.LLM(model=groq_model, reasoning_effort="low")
+        return groq.LLM(model=LLM_MODEL, reasoning_effort="low")
     except TypeError:
-        return groq.LLM(model=groq_model)
+        return groq.LLM(model=LLM_MODEL)
 
 
 # --- Smart Whisper STT: detect language, retry if the label is implausible -----
@@ -904,6 +887,8 @@ async def _webhook_selftest() -> None:
             "A script ID will not work."
         )
     try:
+        import aiohttp
+
         async with aiohttp.ClientSession() as http:
             async with http.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                 body = (await resp.text())[:100].replace("\n", " ")
@@ -949,6 +934,8 @@ async def _save_call_record(agent: OutboundCaller, session: AgentSession, ctx: J
     url = os.getenv("LEAD_WEBHOOK_URL")
     if url:
         try:
+            import aiohttp
+
             payload = {**record, "secret": os.getenv("LEAD_WEBHOOK_SECRET", "")}
             async with aiohttp.ClientSession() as http:
                 # Apps Script answers POSTs with a redirect; aiohttp follows it. Cold starts are slow.
