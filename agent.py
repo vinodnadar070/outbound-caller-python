@@ -74,6 +74,7 @@ SARVAM_TTS_MODEL = os.getenv("SARVAM_TTS_MODEL", "bulbul:v3")
 SARVAM_SPEAKER = os.getenv("SARVAM_SPEAKER", "ritu")
 FISH_TTS_MODEL = os.getenv("FISH_TTS_MODEL", "s2.1-pro-free")
 FISH_VOICE_ID = os.getenv("FISH_VOICE_ID", "")
+FISH_SPEED = float(os.getenv("FISH_SPEED", "1.1"))  # 1.0 = normal, 1.1-1.2 = a little faster
 EDGE_SAMPLE_RATE = 24000
 EDGE_NUM_CHANNELS = 1
 TTS_CACHE_MAX_CHARS = 300
@@ -309,9 +310,9 @@ class FishChunkedStream(tts.ChunkedStream):
         payload: dict[str, Any] = {
             "text": cleaned,
             "format": "mp3",
-            "mp3_bitrate": 64,
-            "sample_rate": EDGE_SAMPLE_RATE,
+            "mp3_bitrate": 128,
             "latency": "balanced",
+            "prosody": {"speed": FISH_SPEED, "volume": 0},
         }
         if self._voice_id:
             payload["reference_id"] = self._voice_id
@@ -978,7 +979,7 @@ async def entrypoint(ctx: JobContext):
     stt_inst = _make_stt()
     agent.stt_ref = stt_inst
 
-    session = AgentSession(
+    session_kwargs: dict[str, Any] = dict(
         vad=silero.VAD.load(
             min_silence_duration=0.4,
             min_speech_duration=0.2,
@@ -990,6 +991,20 @@ async def entrypoint(ctx: JobContext):
         min_endpointing_delay=0.3,
         preemptive_generation=PREEMPTIVE,
     )
+    # Stop the agent cutting itself off mid-sentence (echo or noise counted as the caller
+    # speaking). Only applied if this LiveKit version has the option.
+    import inspect
+
+    _params = inspect.signature(AgentSession.__init__).parameters
+    _wanted = {
+        "min_interruption_duration": float(os.getenv("MIN_INTERRUPTION_SECS", "0.8")),
+        "false_interruption_timeout": 1.5,
+        "resume_false_interruption": True,
+    }
+    for _k, _v in _wanted.items():
+        if _k in _params:
+            session_kwargs[_k] = _v
+    session = AgentSession(**session_kwargs)
 
     @session.on("error")
     def _on_error(ev):
