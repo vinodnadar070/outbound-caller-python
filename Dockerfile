@@ -7,7 +7,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir \
-    "livekit-agents[google,silero]>=1.0.0" \
+    "livekit-agents[google,silero]==1.9.0" \
+    livekit-plugins-groq \
     httpx \
     python-dotenv
 
