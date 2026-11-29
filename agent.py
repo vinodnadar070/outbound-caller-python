@@ -1,3 +1,14 @@
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    JobContext,      # <-- present here
+    RunContext,
+    RoomInputOptions,
+    WorkerOptions,
+    cli,
+    function_tool,
+    get_job_context,
+)
 async def entrypoint(ctx: JobContext) -> None:
     logger.info(f"connecting to room {ctx.room.name}")
     await ctx.connect()
