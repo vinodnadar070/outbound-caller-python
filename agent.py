@@ -450,8 +450,9 @@ def _is_junk_transcript(text: str) -> bool:
     return low.strip(" .!?,") in {"you", "uh", "um", "hmm"}
 
 
-async def _llm_selftest(model: Any) -> None:
+async def _llm_selftest(model: Any, name: str = "") -> None:
     """One tiny request at startup so the logs show whether the LLM works."""
+    name = name or LLM_MODEL
     stream = None
     try:
         ctx = lk_llm.ChatContext()
@@ -461,9 +462,9 @@ async def _llm_selftest(model: Any) -> None:
         async for chunk in stream:
             if chunk.delta and chunk.delta.content:
                 out += chunk.delta.content
-        logger.info(f"LLM selftest OK ({LLM_MODEL}): {out.strip()[:40]!r}")
+        logger.info(f"LLM selftest OK ({name}): {out.strip()[:40]!r}")
     except Exception as e:
-        logger.error(f"LLM selftest FAILED ({LLM_MODEL}): {e!r}")
+        logger.error(f"LLM selftest FAILED ({name}): {e!r}")
     finally:
         if stream is not None:
             try:
@@ -1173,7 +1174,9 @@ async def entrypoint(ctx: JobContext):
 
     asyncio.create_task(_webhook_selftest())
     llm_inst = _make_llm()
-    asyncio.create_task(_llm_selftest(llm_inst))
+    # Test every model separately so the logs show exactly which one works and why one fails.
+    for _name in [LLM_MODEL] + LLM_FALLBACKS:
+        asyncio.create_task(_llm_selftest(_make_one_llm(_name), _name))
 
     stt_inst = _make_stt()
     agent.stt_ref = stt_inst
