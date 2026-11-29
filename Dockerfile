@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN pip install --no-cache-dir \
     "livekit-agents[google,silero]>=1.0.0" \
+    httpx \
     python-dotenv
 
 COPY . .
