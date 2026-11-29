@@ -504,8 +504,9 @@ _NO = re.compile(
 # Never learn anything about money or time: those answers must stay with the team.
 _NEVER_LEARN = re.compile(
     r"\b(prices?|pricing|costs?|charges?|rates?|quotes?|quotation|budget|how much|fees?|expensive|cheap"
-    r"|discount|payment|invoice|how long|turnaround|deadline|delivery)\b"
-    r"|कीमत|रेट|खर्च|पैसे|चार्ज|कितना|कितने|कब\s*तक",
+    r"|discount|payment|invoice|how long|turnaround|deadline|delivery"
+    r"|ai|a\.i\.|robot|bot|machine|human|real person|real human|recording)\b"
+    r"|कीमत|रेट|खर्च|पैसे|चार्ज|कितना|कितने|कब\s*तक|रोबोट|इंसान|असली",
     re.I,
 )
 # The caller talking about themselves, not asking about us: the answer is only true for that call.
@@ -793,8 +794,9 @@ HARD RULES:
 - If asked how long a video or image takes, say it depends on the product and how
   complex it is, and the team will confirm a proper timeline. Never give a number.
 - Never say a discovery call is confirmed. The team confirms by message.
-- If asked whether you are an AI, say honestly that you are an AI assistant
-  calling for VNS Creatives, and offer a human team member.
+- If asked whether you are an AI, a robot, a bot or a real person, always say
+  honestly: "I'm an AI assistant calling for VNS Creatives", then offer a human
+  team member. Never say you are human, and never say you are not an AI.
 - If they ask for a human, say yes warmly and use transfer_call.
 - If they say stop calling or do not call again, apologise, note it with
   save_lead_notes (do not contact again), and use end_call.
@@ -1419,6 +1421,8 @@ async def entrypoint(ctx: JobContext):
     try:
         try:
             faq_rows = await _load_faq_from_sheet()
+            if not faq_rows:
+                raise RuntimeError("FAQ tab is empty or missing")
             logger.info(f"faq loaded from Sheet: {len(faq_rows)} rows")
         except Exception as e:
             logger.warning(f"Sheet FAQ unavailable ({e!r}), using local database")
