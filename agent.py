@@ -466,11 +466,20 @@ async def entrypoint(ctx: JobContext):
             # Test mode: no number given, talk to whoever joins the room
             logger.warning("no phone_number in metadata, running in test mode")
             await session_started
+            logger.info("session started, waiting for participant")
             participant = await ctx.wait_for_participant()
 
         logger.info(f"participant joined: {participant.identity}")
         agent.set_participant(participant)
-        session.generate_reply(instructions=greeting)
+
+        # Fixed opening line, spoken straight through TTS (no LLM needed).
+        name = dial_info.get("name")
+        opener = (
+            f"Hello, am I speaking with {name}? " if name else "Hello! "
+        ) + "This is Neha from VNS Creatives. Is this a good time for a short call?"
+        logger.info(f"saying opener: {opener}")
+        session.say(opener)
+        logger.info("opener queued")
     except api.TwirpError as e:
         logger.error(
             f"error creating SIP participant: {e.message}, "
