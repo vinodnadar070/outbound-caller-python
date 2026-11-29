@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
@@ -21,7 +20,7 @@ from livekit.agents import (
 )
 from livekit.plugins import google, silero
 
-load_dotenv(dotenv_path=".env.local")
+load_dotenv()
 logger = logging.getLogger("outbound-caller")
 logger.setLevel(logging.INFO)
 
@@ -171,6 +170,12 @@ async def entrypoint(ctx: JobContext) -> None:
     phone_number = dial_info.get("phone_number")
     prospect_name = dial_info.get("prospect_name", "there")
     company_name = dial_info.get("company_name", "your brand")
+    google_api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+
+    if not google_api_key:
+        logger.error("Neither GOOGLE_API_KEY nor GEMINI_API_KEY is set in the environment")
+        ctx.shutdown()
+        return
 
     agent = OutboundCaller(
         prospect_name=prospect_name,
@@ -184,16 +189,9 @@ async def entrypoint(ctx: JobContext) -> None:
             model="gemini-2.5-flash-native-audio-preview-09-2025",
             voice="Puck",
             temperature=0.7,
+            api_key=google_api_key,
         ),
         min_endpointing_delay=0.3,
-    )
-
-    session_started = asyncio.create_task(
-        session.start(
-            agent=agent,
-            room=ctx.room,
-            room_input_options=RoomInputOptions(),
-        )
     )
 
     if phone_number:
@@ -201,6 +199,12 @@ async def entrypoint(ctx: JobContext) -> None:
             logger.error("phone_number provided in metadata, but SIP_OUTBOUND_TRUNK_ID is not set")
             ctx.shutdown()
             return
+
+        await session.start(
+            agent=agent,
+            room=ctx.room,
+            room_input_options=RoomInputOptions(),
+        )
 
         participant_identity = str(phone_number)
         try:
@@ -213,7 +217,6 @@ async def entrypoint(ctx: JobContext) -> None:
                     wait_until_answered=True,
                 )
             )
-            await session_started
             participant = await ctx.wait_for_participant(identity=participant_identity)
             logger.info(f"participant joined: {participant.identity}")
             agent.set_participant(participant)
@@ -226,7 +229,11 @@ async def entrypoint(ctx: JobContext) -> None:
             ctx.shutdown()
             return
     else:
-        await session_started
+        await session.start(
+            agent=agent,
+            room=ctx.room,
+            room_input_options=RoomInputOptions(),
+        )
         await session.generate_reply(
             instructions="Say warmly and naturally: Hey, this is Vinod calling from VNS Creatives—did I catch you at a bad time?"
         )
