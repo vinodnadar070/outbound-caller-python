@@ -10,6 +10,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import edge_tts
+import openai
 from dotenv import load_dotenv
 from livekit import api, rtc
 from livekit.agents import (
@@ -18,12 +19,15 @@ from livekit.agents import (
     JobContext,
     RoomInputOptions,
     RunContext,
+    StopResponse,
     WorkerOptions,
     cli,
     function_tool,
     get_job_context,
     tts,
 )
+from livekit.agents import llm as lk_llm
+from livekit.agents import stt as lk_stt
 from livekit.plugins import groq, silero
 
 try:
@@ -65,6 +69,11 @@ EDGE_PITCH = os.getenv("EDGE_TTS_PITCH", "+0Hz")
 # Set EDGE_STREAMING=1 / PREEMPTIVE=1 in env to try the faster modes once audio works.
 EDGE_STREAMING = os.getenv("EDGE_STREAMING", "0") == "1"
 PREEMPTIVE = os.getenv("PREEMPTIVE", "0") == "1"
+# Provider switches (set in blitz env). Defaults keep the free setup.
+TTS_PROVIDER = os.getenv("TTS_PROVIDER", "edge")    # "edge" or "sarvam"
+STT_PROVIDER = os.getenv("STT_PROVIDER", "groq")    # "groq" or "sarvam"
+SARVAM_TTS_MODEL = os.getenv("SARVAM_TTS_MODEL", "bulbul:v3")
+SARVAM_SPEAKER = os.getenv("SARVAM_SPEAKER", "ritu")  # check Sarvam's voice list
 EDGE_SAMPLE_RATE = 24000
 EDGE_NUM_CHANNELS = 1
 
@@ -200,6 +209,52 @@ def _today_ist() -> str:
     return datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%A, %d %B %Y, %I:%M %p IST")
 
 
+# --- Whisper hallucination filter -------------------------------------------
+_JUNK_PHRASES = (
+    "amara.org", "subtitles by", "subtitled by", "thanks for watching",
+    "thank you for watching", "please subscribe", "like and subscribe",
+    "transcribed by", "www.",
+)
+# Scripts we never expect on these calls (Korean, Japanese, Chinese, Thai, Arabic, Cyrillic)
+_BAD_SCRIPTS = re.compile(
+    r"[\u1100-\u11FF\uAC00-\uD7AF\u3040-\u30FF\u4E00-\u9FFF\u0E00-\u0E7F\u0600-\u06FF\u0400-\u04FF]"
+)
+
+
+def _is_junk_transcript(text: str) -> bool:
+    t = (text or "").strip()
+    if not re.search(r"\w", t):
+        return True
+    if _BAD_SCRIPTS.search(t):
+        return True
+    low = t.lower()
+    if any(p in low for p in _JUNK_PHRASES):
+        return True
+    return low.strip(" .!?,") in {"you", "uh", "um", "hmm"}
+
+
+async def _llm_selftest(model: Any) -> None:
+    """One tiny request at startup so the logs show whether the LLM works."""
+    stream = None
+    try:
+        ctx = lk_llm.ChatContext()
+        ctx.add_message(role="user", content="Reply with the single word: ok")
+        stream = model.chat(chat_ctx=ctx)
+        out = ""
+        async for chunk in stream:
+            if chunk.delta and chunk.delta.content:
+                out += chunk.delta.content
+        logger.info(f"LLM selftest OK ({LLM_MODEL}): {out.strip()[:40]!r}")
+    except Exception as e:
+        logger.error(f"LLM selftest FAILED ({LLM_MODEL}): {e!r}")
+    finally:
+        if stream is not None:
+            try:
+                await stream.aclose()
+            except Exception:
+                pass
+
+
 class OutboundCaller(Agent):
     def __init__(
         self,
@@ -268,6 +323,12 @@ Company or brand: {company_name}
         )
         self.participant: rtc.RemoteParticipant | None = None
         self.dial_info = dial_info
+
+    async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
+        text = (getattr(new_message, "text_content", None) or "").strip()
+        if _is_junk_transcript(text):
+            logger.info(f"ignoring junk transcript: {text!r}")
+            raise StopResponse()
 
     def set_participant(self, participant: rtc.RemoteParticipant) -> None:
         self.participant = participant
@@ -381,6 +442,63 @@ STT_PROMPT = (
 USE_STT_PROMPT = os.getenv("STT_USE_PROMPT", "0") == "1"  # off: Whisper can echo the prompt back
 
 
+# --- Sarvam (natural Indian voices) --------------------------------------------
+_SARVAM_LANG = {
+    "hi": "hi-IN", "mr": "mr-IN", "ta": "ta-IN", "te": "te-IN", "kn": "kn-IN",
+    "ml": "ml-IN", "bn": "bn-IN", "gu": "gu-IN",
+}
+
+
+def _sarvam_lang_for(text: str) -> str:
+    """Same script logic as the edge voice picker, mapped to Sarvam language codes."""
+    voice = _select_indian_voice(text, default_voice="en-in")
+    for key, name in INDIAN_VOICES.items():
+        if name == voice and key in _SARVAM_LANG:
+            return _SARVAM_LANG[key]
+    return "en-IN"
+
+
+class SarvamRouterTTS(tts.TTS):
+    """Wraps sarvam.TTS and switches its language to match each reply's script."""
+
+    def __init__(self) -> None:
+        from livekit.plugins import sarvam
+
+        self._inner = sarvam.TTS(
+            target_language_code="en-IN",
+            model=SARVAM_TTS_MODEL,
+            speaker=SARVAM_SPEAKER,
+        )
+        super().__init__(
+            capabilities=tts.TTSCapabilities(streaming=False),
+            sample_rate=self._inner.sample_rate,
+            num_channels=self._inner.num_channels,
+        )
+
+    def synthesize(
+        self,
+        text: str,
+        *,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    ):
+        lang = _sarvam_lang_for(text)
+        try:
+            self._inner.update_options(target_language_code=lang)
+        except Exception as e:
+            logger.warning(f"could not switch Sarvam language to {lang}: {e!r}")
+        logger.info(f"sarvam tts [{lang}]: {text[:60]!r}")
+        return self._inner.synthesize(text, conn_options=conn_options)
+
+
+def _make_tts():
+    if TTS_PROVIDER == "sarvam":
+        try:
+            return SarvamRouterTTS()
+        except Exception as e:
+            logger.error(f"Sarvam TTS unavailable ({e!r}), falling back to edge-tts")
+    return EdgeTTS()
+
+
 def _make_llm() -> groq.LLM:
     # gpt-oss models "think" before answering; keep that short for phone latency.
     try:
@@ -389,9 +507,74 @@ def _make_llm() -> groq.LLM:
         return groq.LLM(model=LLM_MODEL)
 
 
-def _make_stt() -> groq.STT:
+# --- Smart Whisper STT: detect language, retry as Hindi if it is implausible ---
+_LANG_NAME_TO_CODE = {
+    "english": "en", "hindi": "hi", "marathi": "mr", "tamil": "ta", "telugu": "te",
+    "kannada": "kn", "malayalam": "ml", "bengali": "bn", "gujarati": "gu",
+}
+_FALLBACK_LANG = os.getenv("STT_FALLBACK_LANGUAGE", "hi")
+
+
+class SmartWhisperSTT(lk_stt.STT):
+    """Groq Whisper with language auto-detect. If the detected language is not one
+    we expect on these calls (Whisper often mislabels Hindi as Urdu, Korean, Malay...),
+    the same audio is re-transcribed with the fallback language."""
+
+    def __init__(self, *, model: str) -> None:
+        super().__init__(
+            capabilities=lk_stt.STTCapabilities(streaming=False, interim_results=False)
+        )
+        self._model = model
+        self._client = openai.AsyncClient(
+            base_url="https://api.groq.com/openai/v1",
+            api_key=os.environ["GROQ_API_KEY"],
+        )
+
+    async def _transcribe(self, wav: bytes, language: str | None):
+        kwargs: dict[str, Any] = {
+            "file": ("audio.wav", wav, "audio/wav"),
+            "model": self._model,
+            "response_format": "verbose_json",
+        }
+        if language:
+            kwargs["language"] = language
+        return await self._client.audio.transcriptions.create(**kwargs)
+
+    async def _recognize_impl(self, buffer, *, language=None, conn_options=None):
+        wav = rtc.combine_audio_frames(buffer).to_wav_bytes()
+        resp = await self._transcribe(wav, None)
+        detected = (getattr(resp, "language", "") or "").strip().lower()
+        code = _LANG_NAME_TO_CODE.get(detected)
+        text = (resp.text or "").strip()
+
+        if code is None and text:
+            logger.info(f"STT detected {detected!r} (unexpected), retrying as {_FALLBACK_LANG}")
+            resp = await self._transcribe(wav, _FALLBACK_LANG)
+            text = (resp.text or "").strip()
+            code = _FALLBACK_LANG
+        logger.info(f"STT language={code or detected} text={text!r}")
+
+        return lk_stt.SpeechEvent(
+            type=lk_stt.SpeechEventType.FINAL_TRANSCRIPT,
+            alternatives=[lk_stt.SpeechData(language=code or detected or "en", text=text)],
+        )
+
+
+def _make_stt():
+    if STT_PROVIDER == "sarvam":
+        try:
+            from livekit.plugins import sarvam
+
+            return sarvam.STT(language="unknown")  # "unknown" = auto-detect language
+        except Exception as e:
+            logger.error(f"Sarvam STT unavailable ({e!r}), falling back to Groq")
     if STT_LANGUAGE.lower() != "auto":
         return groq.STT(model=STT_MODEL, language=STT_LANGUAGE)
+    if os.getenv("STT_SMART", "1") == "1":
+        try:
+            return SmartWhisperSTT(model=STT_MODEL)
+        except Exception as e:
+            logger.error(f"SmartWhisperSTT unavailable ({e!r}), using plain groq.STT")
     if not USE_STT_PROMPT:
         return groq.STT(model=STT_MODEL, detect_language=True)
     try:
@@ -438,11 +621,18 @@ async def entrypoint(ctx: JobContext):
         dial_info=dial_info,
     )
 
+    llm_inst = _make_llm()
+    asyncio.create_task(_llm_selftest(llm_inst))
+
     session = AgentSession(
-        vad=silero.VAD.load(min_silence_duration=0.3),
+        vad=silero.VAD.load(
+            min_silence_duration=0.4,
+            min_speech_duration=0.2,
+            activation_threshold=0.65,
+        ),
         stt=_make_stt(),
-        llm=_make_llm(),
-        tts=EdgeTTS(),
+        llm=llm_inst,
+        tts=_make_tts(),
         min_endpointing_delay=0.3,
         preemptive_generation=PREEMPTIVE,
     )
