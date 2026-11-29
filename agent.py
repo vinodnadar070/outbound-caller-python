@@ -1,91 +1,96 @@
 from __future__ import annotations
 
 import asyncio
-import logging
-from dotenv import load_dotenv
 import json
+import logging
 import os
 from typing import Any
 
-from livekit import rtc, api
+from dotenv import load_dotenv
+from livekit import api, rtc
 from livekit.agents import (
-    AgentSession,
     Agent,
+    AgentSession,
     JobContext,
-    function_tool,
-    RunContext,
-    get_job_context,
-    cli,
-    WorkerOptions,
     RoomInputOptions,
+    RunContext,
+    WorkerOptions,
+    cli,
+    function_tool,
+    get_job_context,
 )
-from livekit.plugins import (
-    deepgram,
-    openai,
-    cartesia,
-    silero,
-    noise_cancellation,  # noqa: F401
-)
-from livekit.plugins.turn_detector.english import EnglishModel
+from livekit.plugins import google, silero
 
-
-# load environment variables, this is optional, only used for local development
 load_dotenv(dotenv_path=".env.local")
 logger = logging.getLogger("outbound-caller")
 logger.setLevel(logging.INFO)
 
 outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
 
+VNS_INSTRUCTIONS = """
+You are Vinod from VNS Creatives, a 3D product visualization, CGI, and commercial video ad studio,
+making a quick, friendly cold outreach call to a brand or marketing leader.
+
+Rules & Tone:
+- Speak like a sharp, relaxed creative producer talking peer-to-peer—never like a telemarketer, script, or support bot.
+- Keep every response to 1 or 2 short sentences maximum. Never monologue or use bullet lists.
+- Before answering an objection or question, drop in a brief natural acknowledgment like
+  "Oh, I get it—", "Gotcha, makes sense—", or "Right, totally—".
+- If interrupted, stop talking immediately and respond directly to what they just said.
+
+Pitch & Goal:
+- Explain that VNS Creatives creates photorealistic 3D product renders, CGI, and commercial video ads
+  without physical shoot overhead.
+- Ask if they have upcoming product launches or ad creatives, and offer to share samples from
+  vnscreatives.com or book a quick 10-minute walkthrough.
+- If they want to speak with a human team member, confirm first and call `transfer_call`.
+- If they ask for portfolio samples or a follow-up, call `log_portfolio_interest`.
+- If they want to wrap up or say not interested/busy, politely close and call `end_call`.
+- If you hit a voicemail/answering machine greeting, call `detected_answering_machine`.
+"""
+
 
 class OutboundCaller(Agent):
     def __init__(
         self,
         *,
-        name: str,
-        appointment_time: str,
+        prospect_name: str,
+        company_name: str,
         dial_info: dict[str, Any],
     ):
         super().__init__(
             instructions=f"""
-            You are a scheduling assistant for a dental practice. Your interface with user will be voice.
-            You will be on a call with a patient who has an upcoming appointment. Your goal is to confirm the appointment details.
-            As a customer service representative, you will be polite and professional at all times. Allow user to end the conversation.
-
-            When the user would like to be transferred to a human agent, first confirm with them. upon confirmation, use the transfer_call tool.
-            The customer's name is {name}. His appointment is on {appointment_time}.
+            {VNS_INSTRUCTIONS}
+            Prospect name: {prospect_name}.
+            Target brand/company: {company_name}.
             """
         )
-        # keep reference to the participant for transfers
         self.participant: rtc.RemoteParticipant | None = None
-
         self.dial_info = dial_info
 
-    def set_participant(self, participant: rtc.RemoteParticipant):
+    def set_participant(self, participant: rtc.RemoteParticipant) -> None:
         self.participant = participant
 
-    async def hangup(self):
-        """Helper function to hang up the call by deleting the room"""
-
+    async def hangup(self) -> None:
+        """Delete the LiveKit room to end the call."""
         job_ctx = get_job_context()
         await job_ctx.api.room.delete_room(
-            api.DeleteRoomRequest(
-                room=job_ctx.room.name,
-            )
+            api.DeleteRoomRequest(room=job_ctx.room.name)
         )
 
     @function_tool()
-    async def transfer_call(self, ctx: RunContext):
-        """Transfer the call to a human agent, called after confirming with the user"""
-
-        transfer_to = self.dial_info["transfer_to"]
+    async def transfer_call(self, ctx: RunContext) -> str:
+        """Transfer the call to a human agent after confirming with the prospect."""
+        transfer_to = self.dial_info.get("transfer_to")
         if not transfer_to:
-            return "cannot transfer call"
+            return "No transfer number configured for this call."
+
+        if not self.participant:
+            return "Cannot transfer call because no remote participant is connected."
 
         logger.info(f"transferring call to {transfer_to}")
-
-        # let the message play fully before transferring
         await ctx.session.generate_reply(
-            instructions="let the user know you'll be transferring them"
+            instructions="Let the prospect know you're transferring them now."
         )
 
         job_ctx = get_job_context()
@@ -97,142 +102,134 @@ class OutboundCaller(Agent):
                     transfer_to=f"tel:{transfer_to}",
                 )
             )
-
             logger.info(f"transferred call to {transfer_to}")
+            return "Call transferred."
         except Exception as e:
             logger.error(f"error transferring call: {e}")
             await ctx.session.generate_reply(
-                instructions="there was an error transferring the call."
+                instructions="Apologize briefly that the transfer didn't go through."
             )
             await self.hangup()
+            return "Transfer failed."
 
     @function_tool()
-    async def end_call(self, ctx: RunContext):
-        """Called when the user wants to end the call"""
-        logger.info(f"ending the call for {self.participant.identity}")
+    async def end_call(self, ctx: RunContext) -> str:
+        """End the call after finishing the closing line."""
+        identity = self.participant.identity if self.participant else "caller"
+        logger.info(f"ending the call for {identity}")
 
-        # let the agent finish speaking
         current_speech = ctx.session.current_speech
         if current_speech:
             await current_speech.wait_for_playout()
 
         await self.hangup()
+        return "Call ended."
 
     @function_tool()
-    async def look_up_availability(
+    async def log_portfolio_interest(
         self,
         ctx: RunContext,
-        date: str,
-    ):
-        """Called when the user asks about alternative appointment availability
+        contact_channel: str,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        """Record that the prospect wants VNS Creatives samples or follow-up details.
 
         Args:
-            date: The date of the appointment to check availability for
+            contact_channel: Where they prefer to receive details (e.g., email or WhatsApp)
+            notes: Optional notes on product type or campaign needs
         """
+        identity = self.participant.identity if self.participant else "caller"
         logger.info(
-            f"looking up availability for {self.participant.identity} on {date}"
+            f"portfolio interest logged for {identity}: channel={contact_channel}, notes={notes}"
         )
-        await asyncio.sleep(3)
         return {
-            "available_times": ["1pm", "2pm", "3pm"],
+            "status": "logged",
+            "portfolio_url": "https://vnscreatives.com",
+            "contact_channel": contact_channel,
         }
 
     @function_tool()
-    async def confirm_appointment(
-        self,
-        ctx: RunContext,
-        date: str,
-        time: str,
-    ):
-        """Called when the user confirms their appointment on a specific date.
-        Use this tool only when they are certain about the date and time.
-
-        Args:
-            date: The date of the appointment
-            time: The time of the appointment
-        """
-        logger.info(
-            f"confirming appointment for {self.participant.identity} on {date} at {time}"
-        )
-        return "reservation confirmed"
-
-    @function_tool()
-    async def detected_answering_machine(self, ctx: RunContext):
-        """Called when the call reaches voicemail. Use this tool AFTER you hear the voicemail greeting"""
-        logger.info(f"detected answering machine for {self.participant.identity}")
+    async def detected_answering_machine(self, ctx: RunContext) -> str:
+        """Call this AFTER hearing a voicemail or answering machine greeting, then hang up."""
+        identity = self.participant.identity if self.participant else "caller"
+        logger.info(f"detected answering machine for {identity}")
         await self.hangup()
+        return "Voicemail detected; hung up."
 
 
-async def entrypoint(ctx: JobContext):
+async def entrypoint(ctx: JobContext) -> None:
     logger.info(f"connecting to room {ctx.room.name}")
     await ctx.connect()
 
-    # when dispatching the agent, we'll pass it the approriate info to dial the user
-    # dial_info is a dict with the following keys:
-    # - phone_number: the phone number to dial
-    # - transfer_to: the phone number to transfer the call to when requested
-    dial_info = json.loads(ctx.job.metadata)
-    participant_identity = phone_number = dial_info["phone_number"]
+    dial_info: dict[str, Any] = {}
+    if ctx.job.metadata:
+        try:
+            dial_info = json.loads(ctx.job.metadata)
+        except json.JSONDecodeError:
+            logger.warning("ctx.job.metadata was not valid JSON; defaulting to empty dict")
 
-    # look up the user's phone number and appointment details
+    phone_number = dial_info.get("phone_number")
+    prospect_name = dial_info.get("prospect_name", "there")
+    company_name = dial_info.get("company_name", "your brand")
+
     agent = OutboundCaller(
-        name="Jayden",
-        appointment_time="next Tuesday at 3pm",
+        prospect_name=prospect_name,
+        company_name=company_name,
         dial_info=dial_info,
     )
 
-    # the following uses GPT-4o, Deepgram and Cartesia
     session = AgentSession(
-        turn_detection=EnglishModel(),
         vad=silero.VAD.load(),
-        stt=deepgram.STT(),
-        # you can also use OpenAI's TTS with openai.TTS()
-        tts=cartesia.TTS(),
-        llm=openai.LLM(model="gpt-4o"),
-        # you can also use a speech-to-speech model like OpenAI's Realtime API
-        # llm=openai.realtime.RealtimeModel()
+        llm=google.beta.realtime.RealtimeModel(
+            model="gemini-2.5-flash-native-audio-preview-09-2025",
+            voice="Puck",
+            temperature=0.7,
+        ),
+        min_endpointing_delay=0.3,
     )
 
-    # start the session first before dialing, to ensure that when the user picks up
-    # the agent does not miss anything the user says
     session_started = asyncio.create_task(
         session.start(
             agent=agent,
             room=ctx.room,
-            room_input_options=RoomInputOptions(
-                # enable Krisp background voice and noise removal
-                noise_cancellation=noise_cancellation.BVCTelephony(),
-            ),
+            room_input_options=RoomInputOptions(),
         )
     )
 
-    # `create_sip_participant` starts dialing the user
-    try:
-        await ctx.api.sip.create_sip_participant(
-            api.CreateSIPParticipantRequest(
-                room_name=ctx.room.name,
-                sip_trunk_id=outbound_trunk_id,
-                sip_call_to=phone_number,
-                participant_identity=participant_identity,
-                # function blocks until user answers the call, or if the call fails
-                wait_until_answered=True,
+    if phone_number:
+        if not outbound_trunk_id:
+            logger.error("phone_number provided in metadata, but SIP_OUTBOUND_TRUNK_ID is not set")
+            ctx.shutdown()
+            return
+
+        participant_identity = str(phone_number)
+        try:
+            await ctx.api.sip.create_sip_participant(
+                api.CreateSIPParticipantRequest(
+                    room_name=ctx.room.name,
+                    sip_trunk_id=outbound_trunk_id,
+                    sip_call_to=str(phone_number),
+                    participant_identity=participant_identity,
+                    wait_until_answered=True,
+                )
             )
-        )
-
-        # wait for the agent session start and participant join
+            await session_started
+            participant = await ctx.wait_for_participant(identity=participant_identity)
+            logger.info(f"participant joined: {participant.identity}")
+            agent.set_participant(participant)
+        except api.TwirpError as e:
+            logger.error(
+                f"error creating SIP participant: {e.message}, "
+                f"SIP status: {e.metadata.get('sip_status_code')} "
+                f"{e.metadata.get('sip_status')}"
+            )
+            ctx.shutdown()
+            return
+    else:
         await session_started
-        participant = await ctx.wait_for_participant(identity=participant_identity)
-        logger.info(f"participant joined: {participant.identity}")
-
-        agent.set_participant(participant)
-
-    except api.TwirpError as e:
-        logger.error(
-            f"error creating SIP participant: {e.message}, "
-            f"SIP status: {e.metadata.get('sip_status_code')} "
-            f"{e.metadata.get('sip_status')}"
+        await session.generate_reply(
+            instructions="Say warmly and naturally: Hey, this is Vinod calling from VNS Creatives—did I catch you at a bad time?"
         )
-        ctx.shutdown()
 
 
 if __name__ == "__main__":
