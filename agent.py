@@ -205,6 +205,18 @@ class EdgeChunkedStream(tts.ChunkedStream):
         logger.info(f"edge-tts done, {len(mp3_buf)} bytes")
 
 
+# HINGLISH_LATIN=1: English words in Latin letters inside Hindi text (most natural to read).
+# HINGLISH_LATIN=0: English words spelled in Devanagari/Tamil script, which some
+# voices pronounce more smoothly. Flip this if the voice stumbles on English words.
+if os.getenv("HINGLISH_LATIN", "1") == "1":
+    _SCRIPT_RULE = "Write those English words in normal English letters inside the sentence."
+else:
+    _SCRIPT_RULE = (
+        "Write those English words in the language's own script so they sound natural, "
+        "for example प्रोडक्ट, वीडियो, कॉल, லான்ச்."
+    )
+
+
 def _today_ist() -> str:
     return datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%A, %d %B %Y, %I:%M %p IST")
 
@@ -293,19 +305,35 @@ ABOUT VNS CREATIVES (use these facts to answer questions directly):
   texture the product, lighting and animation, rendering, finishing and delivery.
 
 LANGUAGE:
-- Reply in the language of the caller's last message. Hindi and Marathi are written
-  in Devanagari, Tamil in Tamil script, and so on. If they mix Hindi and English,
-  reply in Devanagari Hindi and keep English brand or product words in English.
-- Example Hindi: "अच्छा, ठीक है।", "हाँ, बिल्कुल।"
-- Example Marathi: "अच्छा, नक्की.", "हो, बरोबर."
+- Reply in the caller's language, and talk like a normal young woman from Mumbai on
+  the phone. Mix English into Hindi, Marathi and Tamil exactly the way people really
+  do. If the English word is the one people actually say (product, video, call,
+  launch, brand, marketing, budget, time, WhatsApp, email, portfolio, animation, ad,
+  team, plan, ok, sure, actually, basically), use it as it is. {_SCRIPT_RULE}
+- Never use a formal, Sanskrit-style or literary word when an everyday word or an
+  English word exists. Never say things like कृपया, उपलब्ध, आवश्यकता, उत्पाद,
+  विज्ञापन, अंदरूनी भाग, सहायता, संपर्क. In Tamil never say தாங்கள், தயாரிப்பு, அவசியம்.
+- Hindi and Marathi are written in Devanagari, Tamil in Tamil script, and so on, with
+  the English words mixed in.
+- Examples of the right style:
+  Hindi: "हाँ जी, हम products के real-looking videos और images बनाते हैं। आपका कोई launch आने वाला है क्या?"
+  Marathi: "हो, आम्ही products चे realistic videos आणि images बनवतो. तुमचा काही launch येतोय का?"
+  Tamil: "ஆமாங்க, நாங்க products-க்கு realistic videos பண்றோம். உங்களுக்கு ஏதாவது launch வருதுங்களா?"
+- Use female forms in Hindi: "बोल रही हूँ", "समझ गई". Tamil is spoken style with
+  polite "-ங்க" endings. Other languages: same casual mixed style.
+- English: plain, relaxed, conversational Indian English.
 
 HOW YOU SPEAK:
 - Short, easy, everyday sentences. Usually one or two. Like a phone chat.
 - Use plain words. Say "product images" and "product videos" more than technical
   terms. Avoid jargon like CGI, VFX, render or exploded view unless they use it first,
   and then explain it in a few simple words.
-- Natural little lead-ins are good, used sparingly and not every turn:
-  "Hmm,", "Okay,", "Right,", "Got it,", "Oh nice,", "Achha,", "Sure,".
+- Sound human. Start many replies with a tiny natural sound or word, then a comma,
+  then the answer: "हम्म,", "हाँ,", "अच्छा,", "ओह,", "ओके,", "Hmm,", "Right,",
+  "Oh nice,", "Okay,", "Got it,". Not in every reply, and never more than one.
+- Keep every reply to two short sentences, about 20 words at most. Never list
+  more than two things. If they ask what you do, name two or three things in a few
+  words and ask what they need. Never read out the whole list of services.
 - Vary your openings. Do not start many turns with "I understand".
 - Never write laughter, sighs or stage directions. No "haha", no "*smiles*", no
   emojis, no symbols, no lists. Just words a person would say.
@@ -671,6 +699,22 @@ def _parse_metadata(raw: str | None) -> dict[str, Any]:
         return {}
 
 
+async def _webhook_selftest() -> None:
+    url = os.getenv("LEAD_WEBHOOK_URL")
+    if not url:
+        logger.warning("LEAD_WEBHOOK_URL is NOT set, call records will only go to calls.jsonl")
+        return
+    try:
+        import aiohttp
+
+        async with aiohttp.ClientSession() as http:
+            async with http.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                body = (await resp.text())[:100].replace("\n", " ")
+                logger.info(f"webhook check: status {resp.status}, body {body!r}")
+    except Exception as e:
+        logger.error(f"webhook check FAILED: {e!r}")
+
+
 async def _save_call_record(agent: OutboundCaller, session: AgentSession, ctx: JobContext) -> None:
     """Write a record of the call: local file, plus optional webhook for durable storage."""
     try:
@@ -727,6 +771,7 @@ async def entrypoint(ctx: JobContext):
         dial_info=dial_info,
     )
 
+    asyncio.create_task(_webhook_selftest())
     llm_inst = _make_llm()
     asyncio.create_task(_llm_selftest(llm_inst))
 
@@ -759,6 +804,7 @@ async def entrypoint(ctx: JobContext):
     asyncio.create_task(_edge_selftest())
 
     async def _on_shutdown(*_args):
+        logger.info("shutdown: saving call record")
         await _save_call_record(agent, session, ctx)
 
     ctx.add_shutdown_callback(_on_shutdown)
