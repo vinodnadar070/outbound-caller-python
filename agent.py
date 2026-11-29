@@ -512,7 +512,7 @@ _NEVER_LEARN = re.compile(
 # The caller talking about themselves, not asking about us: the answer is only true for that call.
 _PERSONAL = re.compile(
     r"\b(my|our|mine|i am|i'm|we are|we're|i sell|we sell|i want|i need|we need|we want|call me"
-    r"|my name|i have|we have)\b",
+    r"|my name|i have|we have|called me|calling me|you called|my number|where did you get)\b",
     re.I,
 )
 _QUESTION_START = re.compile(
@@ -539,6 +539,12 @@ def _norm_q(text: str) -> str:
         else:
             out.append(" ")
     return " ".join("".join(out).split())
+
+
+def _statement_only(answer: str) -> str:
+    """Drop follow-up questions ("Anything you're working on?") so the saved answer is generic."""
+    parts = re.split(r"(?<=[.!?।])\s+", (answer or "").strip())
+    return " ".join(p for p in parts if not p.endswith("?")).strip()
 
 
 def _worth_learning(question: str, answer: str, lang: str) -> bool:
@@ -746,6 +752,9 @@ HOW YOU SPEAK:
   right after they agree to talk can be three short sentences). Never list
   more than two things. If they ask what you do, name two or three things in a few
   words and ask what they need. Never read out the whole list of services.
+- Use a Hindi, Marathi or other Indian-language filler sound (like "हम्म," or "अच्छा,")
+  ONLY when the caller is speaking that language. With an English caller use English
+  ones ("Hmm,", "Right,", "Okay,") or none at all.
 - Vary your openings. Do not start many turns with "I understand".
 - Never write laughter, sighs or stage directions. No "haha", no "*smiles*", no
   emojis, no symbols, no lists. Just words a person would say.
@@ -883,6 +892,7 @@ Company or brand: {company_name}
             return
         self._pending_q = None
         question, lang = pending
+        answer = _statement_only(answer)
         if not _worth_learning(question, answer, lang):
             logger.info(f"not learning: {question!r}")
             return
