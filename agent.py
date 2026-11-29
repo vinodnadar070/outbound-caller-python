@@ -46,7 +46,7 @@ outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
 
 # Models are env-configurable so you can swap without editing code.
 # Check https://console.groq.com/docs/models for the current list if this ever 404s.
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "gemini" if os.getenv("GOOGLE_API_KEY") else "groq").lower()
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "groq").lower()  # "groq" or "gemini"
 LLM_MODEL = (
     os.getenv("GEMINI_LLM_MODEL", "gemini-2.5-flash")
     if LLM_PROVIDER == "gemini"
@@ -69,11 +69,11 @@ INDIAN_VOICES: dict[str, str] = {
 }
 
 EDGE_TTS_VOICE = os.getenv("EDGE_TTS_VOICE", "en-IN-NeerjaNeural")
-EDGE_RATE = os.getenv("EDGE_RATE", "-4%")
-EDGE_PITCH = os.getenv("EDGE_PITCH", "+0Hz")
+EDGE_RATE = os.getenv("EDGE_RATE", os.getenv("EDGE_TTS_RATE", "-4%"))
+EDGE_PITCH = os.getenv("EDGE_PITCH", os.getenv("EDGE_TTS_PITCH", "+0Hz"))
 EDGE_STREAMING = os.getenv("EDGE_STREAMING", "0") == "1"
 PREEMPTIVE = os.getenv("PREEMPTIVE", "0") == "1"
-TTS_PROVIDER = os.getenv("TTS_PROVIDER", "fish" if os.getenv("FISH_API_KEY") else "edge")  # "fish", "edge", or "sarvam"
+TTS_PROVIDER = os.getenv("TTS_PROVIDER", "edge")  # "edge", "sarvam" or "fish"
 STT_PROVIDER = os.getenv("STT_PROVIDER", "groq")  # "groq" or "sarvam"
 SARVAM_TTS_MODEL = os.getenv("SARVAM_TTS_MODEL", "bulbul:v3")
 SARVAM_SPEAKER = os.getenv("SARVAM_SPEAKER", "ritu")
@@ -262,11 +262,13 @@ class EdgeChunkedStream(tts.ChunkedStream):
         logger.info(f"edge-tts done, {len(mp3)} bytes")
 
 
-# --- Fish Audio TTS (free tier model s2.1-pro-free) ----------------------------
+# --- Fish Audio TTS -------------------------------------------------------------
 class FishTTS(tts.TTS):
-    """Fish Audio TTS adapter using s2.1-pro-free."""
+    """Fish Audio TTS adapter."""
 
     def __init__(self, *, voice_id: str = FISH_VOICE_ID, model: str = FISH_TTS_MODEL) -> None:
+        if not os.getenv("FISH_API_KEY", "").strip():
+            raise RuntimeError("FISH_API_KEY is not set")
         super().__init__(
             capabilities=tts.TTSCapabilities(streaming=False),
             sample_rate=EDGE_SAMPLE_RATE,
@@ -310,13 +312,11 @@ class FishChunkedStream(tts.ChunkedStream):
             return
 
         api_key = os.getenv("FISH_API_KEY", "").strip()
-        if not api_key:
-            raise RuntimeError("FISH_API_KEY is not set")
-
         payload: dict[str, Any] = {
             "text": cleaned,
             "format": "mp3",
             "mp3_bitrate": 64,
+            "sample_rate": EDGE_SAMPLE_RATE,
             "latency": "balanced",
         }
         if self._voice_id:
@@ -328,7 +328,7 @@ class FishChunkedStream(tts.ChunkedStream):
             "model": self._model,
         }
 
-        logger.info(f"fish-tts synth [{self._model} voice={self._voice_id or 'default'}]: {cleaned[:60]!r}")
+        logger.info(f"fish-tts synth [{self._model}]: {cleaned[:60]!r}")
         async with aiohttp.ClientSession() as http:
             async with http.post(
                 "https://api.fish.audio/v1/tts",
@@ -758,7 +758,7 @@ class SarvamRouterTTS(tts.TTS):
 def _make_tts():
     if TTS_PROVIDER == "fish":
         try:
-            return FishTTS(voice_id=FISH_VOICE_ID, model=FISH_TTS_MODEL)
+            return FishTTS()
         except Exception as e:
             logger.error(f"Fish TTS unavailable ({e!r}), falling back to edge-tts")
     if TTS_PROVIDER == "sarvam":
@@ -769,21 +769,6 @@ def _make_tts():
     return EdgeTTS()
 
 
-def _make_llm():
-    if LLM_PROVIDER == "gemini":
-        google_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-        if google_key:
-            try:
-                return openai.LLM.with_groq if False else _build_gemini_llm(google_key)
-            except Exception as e:
-                logger.error(f"Gemini LLM unavailable ({e!r}), falling back to Groq")
-    # gpt-oss models "think" before answering; keep that short for phone latency.
-    try:
-        return groq.LLM(model=LLM_MODEL, reasoning_effort="low")
-    except TypeError:
-        return groq.LLM(model=LLM_MODEL)
-
-
 def _build_gemini_llm(api_key: str):
     from livekit.plugins import openai as lk_openai
 
@@ -792,6 +777,22 @@ def _build_gemini_llm(api_key: str):
         api_key=api_key,
         base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
     )
+
+
+def _make_llm():
+    if LLM_PROVIDER == "gemini":
+        google_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+        if google_key:
+            try:
+                return _build_gemini_llm(google_key)
+            except Exception as e:
+                logger.error(f"Gemini LLM unavailable ({e!r}), falling back to Groq")
+    groq_model = os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b")
+    # gpt-oss models "think" before answering; keep that short for phone latency.
+    try:
+        return groq.LLM(model=groq_model, reasoning_effort="low")
+    except TypeError:
+        return groq.LLM(model=groq_model)
 
 
 # --- Smart Whisper STT: detect language, retry if the label is implausible -----
@@ -903,8 +904,6 @@ async def _webhook_selftest() -> None:
             "A script ID will not work."
         )
     try:
-        import aiohttp
-
         async with aiohttp.ClientSession() as http:
             async with http.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                 body = (await resp.text())[:100].replace("\n", " ")
@@ -950,8 +949,6 @@ async def _save_call_record(agent: OutboundCaller, session: AgentSession, ctx: J
     url = os.getenv("LEAD_WEBHOOK_URL")
     if url:
         try:
-            import aiohttp
-
             payload = {**record, "secret": os.getenv("LEAD_WEBHOOK_SECRET", "")}
             async with aiohttp.ClientSession() as http:
                 # Apps Script answers POSTs with a redirect; aiohttp follows it. Cold starts are slow.
@@ -1087,14 +1084,3 @@ if __name__ == "__main__":
             agent_name="outbound-caller",
         )
     )
-```[cite: 1]
-
-### Environment Variables to Set on `blitz.cloud`
-* `TTS_PROVIDER=fish`
-* `FISH_API_KEY=your_fish_audio_key`
-* `FISH_VOICE_ID=your_chosen_voice_id` *(optional—uses Fish Audio default if omitted)*[cite: 1]
-* `LLM_PROVIDER=gemini`
-* `GOOGLE_API_KEY=your_google_ai_studio_key`
-* `GEMINI_LLM_MODEL=gemini-2.5-flash` *(or leave `LLM_PROVIDER=groq` with `GROQ_API_KEY` if you want Groq instead)*[cite: 1]
-
-If you want to keep **Groq** for the LLM and only swap the voice to **Fish Audio**, just set `LLM_PROVIDER=groq` and `TTS_PROVIDER=fish` in your env variables[cite: 1].
