@@ -37,7 +37,10 @@ outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
 # Models are env-configurable so you can swap without editing code.
 # If the 8B model fumbles tool calls (end_call / transfer_call), use llama-3.3-70b-versatile.
 LLM_MODEL = os.getenv("GROQ_LLM_MODEL", "llama-3.1-8b-instant")
-STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3")
+# "hi" transcribes Hindi and Hinglish far better than auto-detect. English words
+# in Hindi speech still come out in Latin letters. Set STT_LANGUAGE=auto to detect.
+STT_LANGUAGE = os.getenv("STT_LANGUAGE", "hi")
 
 INDIAN_VOICES: dict[str, str] = {
     "hi": "hi-IN-SwaraNeural",
@@ -341,6 +344,25 @@ Company or brand: {company_name}
         await self.hangup()
 
 
+def _make_stt() -> groq.STT:
+    if STT_LANGUAGE.lower() == "auto":
+        return groq.STT(model=STT_MODEL, detect_language=True)
+    return groq.STT(model=STT_MODEL, language=STT_LANGUAGE)
+
+
+async def _edge_selftest() -> None:
+    """Log whether edge-tts can reach Microsoft from this host."""
+    try:
+        comm = edge_tts.Communicate("Hello", EDGE_TTS_VOICE)
+        size = 0
+        async for chunk in comm.stream():
+            if chunk["type"] == "audio":
+                size += len(chunk["data"])
+        logger.info(f"edge-tts selftest OK, {size} bytes")
+    except Exception as e:
+        logger.error(f"edge-tts selftest FAILED: {e!r}")
+
+
 def _parse_metadata(raw: str | None) -> dict[str, Any]:
     if not raw:
         return {}
@@ -367,12 +389,27 @@ async def entrypoint(ctx: JobContext):
 
     session = AgentSession(
         vad=silero.VAD.load(min_silence_duration=0.3),
-        stt=groq.STT(model=STT_MODEL, detect_language=True),
+        stt=_make_stt(),
         llm=groq.LLM(model=LLM_MODEL),
         tts=EdgeTTS(),
         min_endpointing_delay=0.3,
         preemptive_generation=True,
     )
+
+
+    @session.on("error")
+    def _on_error(ev):
+        logger.error(f"session error: {ev.error!r}")
+
+    @session.on("user_input_transcribed")
+    def _on_heard(ev):
+        logger.info(f"heard [{ev.language}] final={ev.is_final}: {ev.transcript}")
+
+    @session.on("metrics_collected")
+    def _on_metrics(ev):
+        logger.info(f"metrics: {ev.metrics}")
+
+    asyncio.create_task(_edge_selftest())
 
     session_started = asyncio.create_task(
         session.start(
