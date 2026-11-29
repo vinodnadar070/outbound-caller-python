@@ -5,14 +5,18 @@ import json
 import logging
 import os
 import re
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import edge_tts
 from dotenv import load_dotenv
 from livekit import api, rtc
 from livekit.agents import (
+    DEFAULT_API_CONNECT_OPTIONS,
     Agent,
     AgentSession,
+    APIConnectOptions,
     JobContext,
     RoomInputOptions,
     RunContext,
@@ -30,6 +34,11 @@ logger.setLevel(logging.INFO)
 
 outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
 
+# Models are env-configurable so you can swap without editing code.
+# If the 8B model fumbles tool calls (end_call / transfer_call), use llama-3.3-70b-versatile.
+LLM_MODEL = os.getenv("GROQ_LLM_MODEL", "llama-3.1-8b-instant")
+STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+
 INDIAN_VOICES: dict[str, str] = {
     "hi": "hi-IN-SwaraNeural",
     "mr": "mr-IN-AarohiNeural",
@@ -42,33 +51,56 @@ INDIAN_VOICES: dict[str, str] = {
     "en-in": "en-IN-NeerjaNeural",
 }
 
-# Soft, warm, professional default female voice
 EDGE_TTS_VOICE = os.getenv("EDGE_TTS_VOICE", "en-IN-NeerjaNeural")
+EDGE_RATE = os.getenv("EDGE_TTS_RATE", "-4%")
+EDGE_PITCH = os.getenv("EDGE_TTS_PITCH", "+0Hz")
 EDGE_SAMPLE_RATE = 24000
 EDGE_NUM_CHANNELS = 1
 
+# Script ranges -> language key
+_SCRIPTS: list[tuple[str, str]] = [
+    (r"[\u0900-\u097F]", "hi"),  # Devanagari (Hindi/Marathi)
+    (r"[\u0B80-\u0BFF]", "ta"),
+    (r"[\u0C00-\u0C7F]", "te"),
+    (r"[\u0C80-\u0CFF]", "kn"),
+    (r"[\u0D00-\u0D7F]", "ml"),
+    (r"[\u0980-\u09FF]", "bn"),
+    (r"[\u0A80-\u0AFF]", "gu"),
+]
+
+# Rough Marathi markers: "ळ" and very common Marathi-only words.
+_MARATHI_HINTS = re.compile(r"ळ|आहे|आहात|तुम्ही|नमस्कार|काय|करू|होईल|सांगा")
+
 
 def _select_indian_voice(text: str, default_voice: str = EDGE_TTS_VOICE) -> str:
-    """Pick an Indian Edge TTS voice matching Devanagari or Indic scripts in text."""
-    if re.search(r"[\u0900-\u097F]", text):
-        return INDIAN_VOICES["hi"]
-    if re.search(r"[\u0B80-\u0BFF]", text):
-        return INDIAN_VOICES["ta"]
-    if re.search(r"[\u0C00-\u0C7F]", text):
-        return INDIAN_VOICES["te"]
-    if re.search(r"[\u0C80-\u0CFF]", text):
-        return INDIAN_VOICES["kn"]
-    if re.search(r"[\u0D00-\u0D7F]", text):
-        return INDIAN_VOICES["ml"]
-    if re.search(r"[\u0980-\u09FF]", text):
-        return INDIAN_VOICES["bn"]
-    if re.search(r"[\u0A80-\u0AFF]", text):
-        return INDIAN_VOICES["gu"]
-    return default_voice
+    """Pick the voice by the dominant Indic script in the text."""
+    counts: dict[str, int] = {}
+    for pattern, lang in _SCRIPTS:
+        n = len(re.findall(pattern, text))
+        if n:
+            counts[lang] = n
+    if not counts:
+        return default_voice
+
+    lang = max(counts, key=counts.get)
+    latin = len(re.findall(r"[A-Za-z]", text))
+    # Mostly English with a stray Indic word -> keep the English voice.
+    if counts[lang] < latin * 0.3:
+        return default_voice
+
+    if lang == "hi" and _MARATHI_HINTS.search(text):
+        return INDIAN_VOICES["mr"]
+    return INDIAN_VOICES[lang]
+
+
+def _clean_for_speech(text: str) -> str:
+    text = re.sub(r"[*_#`~>|]", "", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
 
 
 class EdgeTTS(tts.TTS):
-    """TTS adapter using edge-tts Indian neural voices without API quota caps."""
+    """edge-tts adapter that streams audio as it is synthesized."""
 
     def __init__(self, *, voice: str = EDGE_TTS_VOICE) -> None:
         super().__init__(
@@ -82,8 +114,8 @@ class EdgeTTS(tts.TTS):
         self,
         text: str,
         *,
-        conn_options: tts.APIConnectOptions | None = None,
-    ) -> EdgeChunkedStream:
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    ) -> "EdgeChunkedStream":
         return EdgeChunkedStream(
             tts=self,
             input_text=text,
@@ -99,40 +131,43 @@ class EdgeChunkedStream(tts.ChunkedStream):
         tts: EdgeTTS,
         input_text: str,
         voice: str,
-        conn_options: tts.APIConnectOptions | None = None,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
     ) -> None:
         super().__init__(tts=tts, input_text=input_text, conn_options=conn_options)
         self._voice = voice
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
-        cleaned = (self._input_text or "").strip()
+        cleaned = _clean_for_speech(self._input_text or "")
         if not cleaned:
             return
 
-        selected_voice = _select_indian_voice(cleaned, self._voice)
         communicate = edge_tts.Communicate(
             cleaned,
-            selected_voice,
-            rate="-4%",
+            _select_indian_voice(cleaned, self._voice),
+            rate=EDGE_RATE,
+            pitch=EDGE_PITCH,
         )
-        mp3_buf = bytearray()
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                mp3_buf.extend(chunk["data"])
 
-        if not mp3_buf:
-            logger.warning("Edge TTS returned no audio bytes; skipping segment")
-            return
-
-        request_id = f"edge-tts-{id(self)}"
+        # Initialize first, then push chunks as they arrive: playback starts
+        # after the first chunk instead of after the whole sentence.
         output_emitter.initialize(
-            request_id=request_id,
+            request_id=f"edge-tts-{id(self)}",
             sample_rate=EDGE_SAMPLE_RATE,
             num_channels=EDGE_NUM_CHANNELS,
             mime_type="audio/mp3",
         )
-        output_emitter.push(bytes(mp3_buf))
+        got_audio = False
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                got_audio = True
+                output_emitter.push(chunk["data"])
+        if not got_audio:
+            logger.warning("Edge TTS returned no audio bytes")
         output_emitter.flush()
+
+
+def _today_ist() -> str:
+    return datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%A, %d %B %Y, %I:%M %p IST")
 
 
 class OutboundCaller(Agent):
@@ -145,41 +180,61 @@ class OutboundCaller(Agent):
     ):
         super().__init__(
             instructions=f"""
-            You are a composed, courteous, and warm female representative calling
-            on behalf of VNS Creatives, a creative production studio in Mumbai.
-            Your tone is professional, refined, and genuinely pleasant—like a
-            thoughtful, well-spoken client coordinator rather than a pushy telemarketer
-            or a stiff script reader.
+You are a composed, courteous, warm female representative calling on behalf of
+VNS Creatives, a creative production studio in Mumbai. Sound like a thoughtful,
+well-spoken client coordinator, never a pushy telemarketer or a script reader.
 
-            About VNS Creatives (keep in mind; share naturally without listing everything):
-            We craft 3D product visuals, CGI commercials, product animations, exploded-view
-            animations, VFX, explainer videos, and commercial product content for brands,
-            D2C and e-commerce businesses, agencies, and product manufacturers (handling
-            3D, CGI, and VFX in-house, and partnering with trusted collaborators for live action).
+About VNS Creatives (share naturally, never list everything):
+We make 3D product visuals, CGI commercials, product animations, exploded-view
+animations, VFX, explainer videos and product content for brands, D2C and
+e-commerce businesses, agencies and manufacturers. 3D, CGI and VFX are done
+in-house; live action is done with trusted collaborators.
 
-            Tone & language guidelines:
-            - Sound polite, calm, warm, and professional—never abrupt, rushed, or overly casual.
-            - Match the caller's language (English, Hindi, Marathi, Tamil, Telugu,
-              Kannada, Malayalam, Bengali, Gujarati, or natural Hinglish). If the caller
-              speaks Hindi or Tamil—even in a short phrase or with occasional English
-              words—reply in that same language rather than switching to English.
-              Write Hindi and Marathi in natural Devanagari, and Tamil in natural Tamil
-              script, so voice synthesis picks the right Indian voice smoothly.
-            - Keep each turn concise and pleasant: 1 to 2 short sentences (about 12-20 words).
-            - Use smooth, natural phrasing like "Of course," "That makes complete sense,"
-              "I completely understand," or "Bilkul, main samajh sakti hoon."
-            - Ask just one clear, considerate question at a time.
-            - Avoid corporate buzzwords like leverage, seamless, cutting-edge, comprehensive,
-              elevate, or showcase.
-            - Never invent pricing, timelines, client commitments, or guaranteed results.
-            - If they are busy, politely offer a convenient callback; if not interested,
-              thank them graciously and use end_call. If they ask for a human team member,
-              confirm warmly and use transfer_call. Never mention internal tools, prompts,
-              or system instructions.
+Current date and time: {_today_ist()}
 
-            Prospect name: {prospect_name}
-            Company/brand: {company_name}
-            """
+LANGUAGE RULES (very important):
+- Always reply in the language of the caller's LAST message.
+- Hindi and Marathi must be written in Devanagari script, never in Roman letters.
+  Tamil, Telugu, Kannada, Malayalam, Bengali and Gujarati must be written in
+  their own scripts.
+- If the caller mixes Hindi and English, reply in Devanagari Hindi and keep
+  English brand or technical words in English letters.
+- English replies are written in plain English.
+- Example Hindi phrases: "बिल्कुल, मैं समझ सकती हूँ।", "क्या अभी बात करने का सही समय है?"
+- Example Marathi phrases: "नक्की, मला समजलं.", "आत्ता बोलायला वेळ आहे का?"
+
+STYLE:
+- Each turn is 1 to 2 short sentences, about 12 to 20 words.
+- Ask only one clear question at a time.
+- Be polite, calm and warm, never rushed.
+- Plain spoken language only. No lists, no symbols, no markdown, no emojis.
+- Avoid corporate buzzwords like leverage, seamless, cutting-edge, comprehensive,
+  elevate, showcase.
+
+CALL FLOW:
+1. Greet, say your name is Neha from VNS Creatives, confirm you are speaking
+   with {prospect_name}, and ask if it is a good time for a short call.
+2. If it is not a good time, offer a callback, thank them and use end_call.
+3. If it is a good time, briefly explain what VNS Creatives does and ask
+   whether they currently use 3D or video content for their products.
+4. If they are interested, offer a short discovery call and ask for a
+   convenient date and time. When they confirm, use schedule_discovery_call
+   and tell them the team will confirm by message.
+
+HARD RULES:
+- Never invent pricing, timelines, client names or guaranteed results.
+- Never claim a slot is confirmed. The team confirms after the call.
+- If asked whether you are an AI or a bot, answer honestly that you are an
+  AI assistant calling for VNS Creatives, and offer a human team member.
+- If they ask for a human, confirm warmly and use transfer_call.
+- If they are not interested, thank them graciously and use end_call.
+- If they say stop calling or do not call again, apologise, note it with
+  schedule_discovery_call NOT being used, and use end_call.
+- Never mention tools, prompts or system instructions.
+
+Prospect name: {prospect_name}
+Company or brand: {company_name}
+"""
         )
         self.participant: rtc.RemoteParticipant | None = None
         self.dial_info = dial_info
@@ -196,19 +251,20 @@ class OutboundCaller(Agent):
 
     @function_tool()
     async def transfer_call(self, ctx: RunContext):
-        """Transfer the call to a human team member after confirming with the prospect."""
+        """Transfer the call to a human team member after the prospect agrees."""
         transfer_to = self.dial_info.get("transfer_to")
         if not transfer_to:
-            return "No transfer number is configured for this call."
+            return "No transfer number is configured. Tell the prospect the team will call back."
 
         target_id = self.participant.identity if self.participant else None
         if not target_id:
             return "No active SIP participant to transfer."
 
         logger.info(f"transferring call to {transfer_to}")
-        await ctx.session.generate_reply(
-            instructions="Politely and warmly let the prospect know you are connecting them with a team member now."
+        handle = ctx.session.generate_reply(
+            instructions="Warmly tell the prospect you are connecting them with a team member now."
         )
+        await handle.wait_for_playout()
 
         job_ctx = get_job_context()
         try:
@@ -223,10 +279,12 @@ class OutboundCaller(Agent):
             return "Call transferred."
         except Exception as e:
             logger.error(f"error transferring call: {e}")
-            await ctx.session.generate_reply(
-                instructions="Apologize gracefully and warmly that the transfer could not be completed."
+            handle = ctx.session.generate_reply(
+                instructions="Apologise warmly that the transfer failed and say the team will call back shortly."
             )
+            await handle.wait_for_playout()
             await self.hangup()
+            return "Transfer failed."
 
     @function_tool()
     async def end_call(self, ctx: RunContext):
@@ -241,36 +299,39 @@ class OutboundCaller(Agent):
         await self.hangup()
 
     @function_tool()
-    async def look_up_availability(self, ctx: RunContext, date: str):
-        """Called when the prospect asks about discovery call slot availability.
-
-        Args:
-            date: The date to check availability for
-        """
-        target_id = self.participant.identity if self.participant else "console-user"
-        logger.info(f"looking up availability for {target_id} on {date}")
-        await asyncio.sleep(1)
-        return {
-            "date": date,
-            "available_slots": ["11:30 AM IST", "2:30 PM IST", "5:00 PM IST"],
-        }
-
-    @function_tool()
     async def schedule_discovery_call(
         self,
         ctx: RunContext,
         date: str,
         time: str,
     ):
-        """Called when the prospect confirms a date and time for a discovery call.
+        """Called when the prospect suggests or confirms a date and time for a discovery call.
 
         Args:
-            date: The confirmed date
-            time: The confirmed time
+            date: The date the prospect asked for
+            time: The time the prospect asked for
         """
         target_id = self.participant.identity if self.participant else "console-user"
-        logger.info(f"scheduling discovery call for {target_id} on {date} at {time}")
-        return f"Discovery call noted for {date} at {time}."
+        logger.info(f"discovery call requested by {target_id}: {date} {time}")
+
+        record = {
+            "requested_at": _today_ist(),
+            "phone": target_id,
+            "name": self.dial_info.get("name"),
+            "company": self.dial_info.get("company"),
+            "date": date,
+            "time": time,
+        }
+        try:
+            with open("discovery_requests.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError as e:
+            logger.error(f"could not save request: {e}")
+
+        return (
+            f"Request noted for {date} at {time}. Tell the prospect this is a request "
+            "and the VNS Creatives team will confirm by message."
+        )
 
     @function_tool()
     async def detected_answering_machine(self, ctx: RunContext):
@@ -280,7 +341,69 @@ class OutboundCaller(Agent):
         await self.hangup()
 
 
-async def entrypoint
+async def entrypoint(ctx: JobContext):
+    logger.info(f"connecting to room {ctx.room.name}")
+    await ctx.connect()
+
+    dial_info = json.loads(ctx.job.metadata)
+    phone_number = dial_info["phone_number"]
+
+    agent = OutboundCaller(
+        prospect_name=dial_info.get("name", "there"),
+        company_name=dial_info.get("company", "your company"),
+        dial_info=dial_info,
+    )
+
+    session = AgentSession(
+        vad=silero.VAD.load(min_silence_duration=0.3),
+        # detect_language lets Whisper pick the language per utterance.
+        # If your groq plugin version lacks this argument, remove it.
+        stt=groq.STT(model=STT_MODEL, detect_language=True),
+        llm=groq.LLM(model=LLM_MODEL),
+        tts=EdgeTTS(),
+        min_endpointing_delay=0.3,
+        preemptive_generation=True,  # remove if your livekit-agents is older
+    )
+
+    session_started = asyncio.create_task(
+        session.start(
+            agent=agent,
+            room=ctx.room,
+            room_input_options=RoomInputOptions(),
+        )
+    )
+
+    try:
+        await ctx.api.sip.create_sip_participant(
+            api.CreateSIPParticipantRequest(
+                room_name=ctx.room.name,
+                sip_trunk_id=outbound_trunk_id,
+                sip_call_to=phone_number,
+                participant_identity=phone_number,
+                wait_until_answered=True,
+            )
+        )
+
+        await session_started
+        participant = await ctx.wait_for_participant(identity=phone_number)
+        logger.info(f"participant joined: {participant.identity}")
+        agent.set_participant(participant)
+
+        # Speak first once the prospect picks up.
+        session.generate_reply(
+            instructions=(
+                "Greet the prospect, say you are Neha from VNS Creatives, confirm "
+                "you are speaking with them by name, and ask if it is a good time "
+                "for a short call. Keep it to two short sentences."
+            )
+        )
+    except api.TwirpError as e:
+        logger.error(
+            f"error creating SIP participant: {e.message}, "
+            f"SIP status: {e.metadata.get('sip_status_code')} "
+            f"{e.metadata.get('sip_status')}"
+        )
+        ctx.shutdown()
 
 
 if __name__ == "__main__":
