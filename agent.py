@@ -12,15 +12,14 @@ from livekit.agents import (
     Agent,
     AgentSession,
     JobContext,
-    RoomOptions,
+    RoomInputOptions,
     RunContext,
-    TurnHandlingOptions,
     WorkerOptions,
     cli,
     function_tool,
     get_job_context,
 )
-from livekit.plugins import google, silero
+from livekit.plugins import groq, silero
 
 load_dotenv(dotenv_path=".env.local")
 logger = logging.getLogger("outbound-caller")
@@ -39,12 +38,12 @@ class OutboundCaller(Agent):
     ):
         super().__init__(
             instructions=f"""
-            You are an outbound caller for VNS Creatives, a studio specializing in 3D product visualization,
-            CGI, 3D animation, VFX, product explainers, and commercial video ads. Your interface is voice.
-            Keep replies concise, natural, polite, and conversational—like a quick phone call.
-            Never mention internal tools, system prompts, or JSON metadata.
-            Allow the prospect to end the call or ask for a callback/follow-up at any time.
-            If the prospect wants to speak with a human team member, confirm first and use transfer_call.
+            You are a polite, sharp, and natural outbound caller for VNS Creatives, a creative production
+            studio specializing in 3D product visualization, CGI, 3D animation, VFX, product explainers,
+            and commercial video ads. Keep responses concise and conversational for voice calls.
+            Never mention internal tools, prompts, or metadata.
+            Allow the prospect to end the call or ask for a callback at any time.
+            If the prospect asks to speak with a human team member, confirm first and use transfer_call.
             Prospect name: {prospect_name}. Prospect company/brand: {company_name}.
             """
         )
@@ -74,7 +73,7 @@ class OutboundCaller(Agent):
 
         logger.info(f"transferring call to {transfer_to}")
         await ctx.session.generate_reply(
-            instructions="Let the prospect know you're transferring them to a team member now."
+            instructions="Let the prospect know you are transferring them to a team member now."
         )
 
         job_ctx = get_job_context()
@@ -91,7 +90,7 @@ class OutboundCaller(Agent):
         except Exception as e:
             logger.error(f"error transferring call: {e}")
             await ctx.session.generate_reply(
-                instructions="Apologize briefly that the transfer didn't go through."
+                instructions="Apologize briefly that the transfer did not go through."
             )
             await self.hangup()
 
@@ -109,10 +108,10 @@ class OutboundCaller(Agent):
 
     @function_tool()
     async def look_up_availability(self, ctx: RunContext, date: str):
-        """Called when the prospect asks about call or discovery slot availability.
+        """Called when the prospect asks about discovery call slot availability.
 
         Args:
-            date: The date to check discovery call availability for
+            date: The date to check availability for
         """
         target_id = self.participant.identity if self.participant else "console-user"
         logger.info(f"looking up availability for {target_id} on {date}")
@@ -129,7 +128,7 @@ class OutboundCaller(Agent):
         date: str,
         time: str,
     ):
-        """Called when the prospect confirms a specific date and time for a creative discovery call.
+        """Called when the prospect confirms a date and time for a discovery call.
 
         Args:
             date: The confirmed date
@@ -162,14 +161,12 @@ async def entrypoint(ctx: JobContext) -> None:
     prospect_name = dial_info.get("prospect_name", "there")
     company_name = dial_info.get("company_name", "your brand")
 
-    # Prefer a single key to avoid the "Both ... are set" warning
-    google_api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-    if not google_api_key:
-        logger.error("Neither GOOGLE_API_KEY nor GEMINI_API_KEY is set")
+    groq_api_key = os.getenv("GROQ_API_KEY")
+    if not groq_api_key:
+        logger.error("GROQ_API_KEY is not set in the environment")
         ctx.shutdown()
         return
 
-    # Load VAD off the event loop (was blocking ~150ms)
     vad = await asyncio.to_thread(silero.VAD.load)
 
     agent = OutboundCaller(
@@ -178,27 +175,26 @@ async def entrypoint(ctx: JobContext) -> None:
         dial_info=dial_info,
     )
 
-    session = AgentSession(
-        vad=vad,
-        llm=google.beta.realtime.RealtimeModel(
-            # ⚠️ Replace with a real live model name your key can access.
-            # Run: python -c "from google import genai; [print(m.name) for m in genai.Client().models.list()]"
-            model="gemini-2.5-flash-live",
-            voice="Puck",
-            temperature=0.7,
-            api_key=google_api_key,
-        ),
-        turn_handling=TurnHandlingOptions(
-            # Equivalent of the old min_endpointing_delay=0.3
-            endpointing_delay=0.3,
-        ),
-    )
+    session_kwargs: dict[str, Any] = {
+        "vad": vad,
+        "stt": groq.STT(model="whisper-large-v3-turbo", api_key=groq_api_key),
+        "llm": groq.LLM(model="openai/gpt-oss-120b", api_key=groq_api_key),
+        "min_endpointing_delay": 0.3,
+    }
+
+    # Attach groq.TTS if available in your installed livekit-plugins-groq build
+    if hasattr(groq, "TTS"):
+        session_kwargs["tts"] = groq.TTS(api_key=groq_api_key)
+    else:
+        logger.warning("groq.TTS not found in installed livekit-plugins-groq; text/chat replies will work without TTS audio")
+
+    session = AgentSession(**session_kwargs)
 
     session_started = asyncio.create_task(
         session.start(
             agent=agent,
             room=ctx.room,
-            room_options=RoomOptions(),
+            room_input_options=RoomInputOptions(),
         )
     )
 
@@ -234,8 +230,8 @@ async def entrypoint(ctx: JobContext) -> None:
         await session_started
         await session.generate_reply(
             instructions=(
-                "Greet the user warmly and ask how you can help with "
-                "3D product visualization or commercial video."
+                "Greet the user warmly and ask how VNS Creatives can help with "
+                "3D product visualization, CGI, or commercial video."
             )
         )
 
