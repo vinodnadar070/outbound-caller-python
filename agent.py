@@ -324,34 +324,65 @@ class FishChunkedStream(tts.ChunkedStream):
         }
 
         logger.info(f"fish-tts synth [{self._model}]: {cleaned[:60]!r}")
+
+        # 1) Cached audio (opener and other repeated lines play instantly)
+        key = db.tts_key(f"fish|{self._model}|{self._voice_id}|{FISH_SPEED}", cleaned)
+        cached: bytes | None = None
+        try:
+            cached = await asyncio.to_thread(db.tts_get, key)
+        except Exception as e:
+            logger.warning(f"fish cache read failed: {e!r}")
+        if cached:
+            logger.info("fish tts cache hit")
+            output_emitter.initialize(
+                request_id=f"fish-tts-{id(self)}",
+                sample_rate=EDGE_SAMPLE_RATE,
+                num_channels=EDGE_NUM_CHANNELS,
+                mime_type="audio/mp3",
+            )
+            output_emitter.push(cached)
+            output_emitter.flush()
+            return
+
+        # 2) Stream from Fish: start playing as soon as the first bytes arrive.
         audio = bytearray()
+        started = False
         async with aiohttp.ClientSession() as http:
             async with http.post(
                 "https://api.fish.audio/v1/tts",
                 json=payload,
                 headers=headers,
-                timeout=aiohttp.ClientTimeout(total=20),
+                timeout=aiohttp.ClientTimeout(total=25, sock_read=15),
             ) as resp:
                 if resp.status != 200:
                     body = (await resp.text())[:200]
                     raise RuntimeError(f"Fish TTS HTTP {resp.status}: {body}")
-                async for chunk in resp.content.iter_chunked(4096):
+                async for chunk in resp.content.iter_chunked(2048):
+                    if not chunk:
+                        continue
+                    if not started:
+                        # Initialise only after real audio arrives, so the Edge
+                        # fallback can still take over if Fish fails before this.
+                        output_emitter.initialize(
+                            request_id=f"fish-tts-{id(self)}",
+                            sample_rate=EDGE_SAMPLE_RATE,
+                            num_channels=EDGE_NUM_CHANNELS,
+                            mime_type="audio/mp3",
+                        )
+                        started = True
                     audio.extend(chunk)
+                    output_emitter.push(chunk)
 
-        if not audio:
+        if not started:
             raise RuntimeError("Fish TTS returned no audio bytes")
-
-        # Only start the emitter once we know the audio is good, so the
-        # fallback voice can take over cleanly if Fish fails.
-        output_emitter.initialize(
-            request_id=f"fish-tts-{id(self)}",
-            sample_rate=EDGE_SAMPLE_RATE,
-            num_channels=EDGE_NUM_CHANNELS,
-            mime_type="audio/mp3",
-        )
-        output_emitter.push(bytes(audio))
         output_emitter.flush()
         logger.info(f"fish-tts done, {len(audio)} bytes")
+
+        if len(cleaned) < 300:
+            try:
+                await asyncio.to_thread(db.tts_put, key, bytes(audio))
+            except Exception as e:
+                logger.warning(f"fish cache write failed: {e!r}")
 
 
 # HINGLISH_LATIN=1: English words in Latin letters inside native-language text.
