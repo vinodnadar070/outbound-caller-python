@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -11,8 +12,8 @@ from livekit.agents import (
     Agent,
     AgentSession,
     JobContext,
-    RoomInputOptions,
     RunContext,
+    RoomInputOptions,
     WorkerOptions,
     cli,
     function_tool,
@@ -20,33 +21,11 @@ from livekit.agents import (
 )
 from livekit.plugins import google, silero
 
-load_dotenv()
+load_dotenv(dotenv_path=".env.local")
 logger = logging.getLogger("outbound-caller")
 logger.setLevel(logging.INFO)
 
 outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
-
-VNS_INSTRUCTIONS = """
-You are Vinod from VNS Creatives, a 3D product visualization, CGI, and commercial video ad studio,
-making a quick, friendly cold outreach call to a brand or marketing leader.
-
-Rules & Tone:
-- Speak like a sharp, relaxed creative producer talking peer-to-peer—never like a telemarketer, script, or support bot.
-- Keep every response to 1 or 2 short sentences maximum. Never monologue or use bullet lists.
-- Before answering an objection or question, drop in a brief natural acknowledgment like
-  "Oh, I get it—", "Gotcha, makes sense—", or "Right, totally—".
-- If interrupted, stop talking immediately and respond directly to what they just said.
-
-Pitch & Goal:
-- Explain that VNS Creatives creates photorealistic 3D product renders, CGI, and commercial video ads
-  without physical shoot overhead.
-- Ask if they have upcoming product launches or ad creatives, and offer to share samples from
-  vnscreatives.com or book a quick 10-minute walkthrough.
-- If they want to speak with a human team member, confirm first and call `transfer_call`.
-- If they ask for portfolio samples or a follow-up, call `log_portfolio_interest`.
-- If they want to wrap up or say not interested/busy, politely close and call `end_call`.
-- If you hit a voicemail/answering machine greeting, call `detected_answering_machine`.
-"""
 
 
 class OutboundCaller(Agent):
@@ -59,9 +38,13 @@ class OutboundCaller(Agent):
     ):
         super().__init__(
             instructions=f"""
-            {VNS_INSTRUCTIONS}
-            Prospect name: {prospect_name}.
-            Target brand/company: {company_name}.
+            You are an outbound caller for VNS Creatives, a studio specializing in 3D product visualization,
+            CGI, 3D animation, VFX, product explainers, and commercial video ads. Your interface is voice.
+            Keep replies concise, natural, polite, and conversational—like a quick phone call.
+            Never mention internal tools, system prompts, or JSON metadata.
+            Allow the prospect to end the call or ask for a callback/follow-up at any time.
+            If the prospect wants to speak with a human team member, confirm first and use transfer_call.
+            Prospect name: {prospect_name}. Prospect company/brand: {company_name}.
             """
         )
         self.participant: rtc.RemoteParticipant | None = None
@@ -71,25 +54,28 @@ class OutboundCaller(Agent):
         self.participant = participant
 
     async def hangup(self) -> None:
-        """Delete the LiveKit room to end the call."""
+        """End the call by deleting the LiveKit room."""
         job_ctx = get_job_context()
         await job_ctx.api.room.delete_room(
-            api.DeleteRoomRequest(room=job_ctx.room.name)
+            api.DeleteRoomRequest(
+                room=job_ctx.room.name,
+            )
         )
 
     @function_tool()
-    async def transfer_call(self, ctx: RunContext) -> str:
-        """Transfer the call to a human agent after confirming with the prospect."""
+    async def transfer_call(self, ctx: RunContext):
+        """Transfer the call to a human team member after confirming with the prospect."""
         transfer_to = self.dial_info.get("transfer_to")
         if not transfer_to:
-            return "No transfer number configured for this call."
+            return "No transfer number is configured for this call."
 
-        if not self.participant:
-            return "Cannot transfer call because no remote participant is connected."
+        target_id = self.participant.identity if self.participant else None
+        if not target_id:
+            return "No active SIP participant to transfer."
 
         logger.info(f"transferring call to {transfer_to}")
         await ctx.session.generate_reply(
-            instructions="Let the prospect know you're transferring them now."
+            instructions="Let the prospect know you're transferring them to a team member now."
         )
 
         job_ctx = get_job_context()
@@ -97,7 +83,7 @@ class OutboundCaller(Agent):
             await job_ctx.api.sip.transfer_sip_participant(
                 api.TransferSIPParticipantRequest(
                     room_name=job_ctx.room.name,
-                    participant_identity=self.participant.identity,
+                    participant_identity=target_id,
                     transfer_to=f"tel:{transfer_to}",
                 )
             )
@@ -109,51 +95,61 @@ class OutboundCaller(Agent):
                 instructions="Apologize briefly that the transfer didn't go through."
             )
             await self.hangup()
-            return "Transfer failed."
 
     @function_tool()
-    async def end_call(self, ctx: RunContext) -> str:
-        """End the call after finishing the closing line."""
-        identity = self.participant.identity if self.participant else "caller"
-        logger.info(f"ending the call for {identity}")
+    async def end_call(self, ctx: RunContext):
+        """Called when the prospect wants to end the call or says goodbye."""
+        target_id = self.participant.identity if self.participant else "console-user"
+        logger.info(f"ending the call for {target_id}")
 
         current_speech = ctx.session.current_speech
         if current_speech:
             await current_speech.wait_for_playout()
 
         await self.hangup()
-        return "Call ended."
 
     @function_tool()
-    async def log_portfolio_interest(
+    async def look_up_availability(
         self,
         ctx: RunContext,
-        contact_channel: str,
-        notes: str = "",
-    ) -> dict[str, Any]:
-        """Record that the prospect wants VNS Creatives samples or follow-up details.
+        date: str,
+    ):
+        """Called when the prospect asks about call or discovery slot availability.
 
         Args:
-            contact_channel: Where they prefer to receive details (e.g., email or WhatsApp)
-            notes: Optional notes on product type or campaign needs
+            date: The date to check discovery call availability for
         """
-        identity = self.participant.identity if self.participant else "caller"
-        logger.info(
-            f"portfolio interest logged for {identity}: channel={contact_channel}, notes={notes}"
-        )
+        target_id = self.participant.identity if self.participant else "console-user"
+        logger.info(f"looking up availability for {target_id} on {date}")
+        await asyncio.sleep(1)
         return {
-            "status": "logged",
-            "portfolio_url": "https://vnscreatives.com",
-            "contact_channel": contact_channel,
+            "date": date,
+            "available_slots": ["11:30 AM IST", "2:30 PM IST", "5:00 PM IST"],
         }
 
     @function_tool()
-    async def detected_answering_machine(self, ctx: RunContext) -> str:
-        """Call this AFTER hearing a voicemail or answering machine greeting, then hang up."""
-        identity = self.participant.identity if self.participant else "caller"
-        logger.info(f"detected answering machine for {identity}")
+    async def schedule_discovery_call(
+        self,
+        ctx: RunContext,
+        date: str,
+        time: str,
+    ):
+        """Called when the prospect confirms a specific date and time for a creative discovery call.
+
+        Args:
+            date: The confirmed date
+            time: The confirmed time
+        """
+        target_id = self.participant.identity if self.participant else "console-user"
+        logger.info(f"scheduling discovery call for {target_id} on {date} at {time}")
+        return f"Discovery call noted for {date} at {time}."
+
+    @function_tool()
+    async def detected_answering_machine(self, ctx: RunContext):
+        """Called when the call reaches voicemail after hearing the voicemail greeting."""
+        target_id = self.participant.identity if self.participant else "unknown"
+        logger.info(f"detected answering machine for {target_id}")
         await self.hangup()
-        return "Voicemail detected; hung up."
 
 
 async def entrypoint(ctx: JobContext) -> None:
@@ -173,7 +169,7 @@ async def entrypoint(ctx: JobContext) -> None:
     google_api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
 
     if not google_api_key:
-        logger.error("Neither GOOGLE_API_KEY nor GEMINI_API_KEY is set in the environment")
+        logger.error("Neither GOOGLE_API_KEY nor GEMINI_API_KEY is set")
         ctx.shutdown()
         return
 
@@ -193,19 +189,20 @@ async def entrypoint(ctx: JobContext) -> None:
         ),
         min_endpointing_delay=0.3,
     )
-    
 
-    if phone_number:
-        if not outbound_trunk_id:
-            logger.error("phone_number provided in metadata, but SIP_OUTBOUND_TRUNK_ID is not set")
-            ctx.shutdown()
-            return
-
-        await session.start(
+    session_started = asyncio.create_task(
+        session.start(
             agent=agent,
             room=ctx.room,
             room_input_options=RoomInputOptions(),
         )
+    )
+
+    if phone_number:
+        if not outbound_trunk_id:
+            logger.error("phone_number was provided, but SIP_OUTBOUND_TRUNK_ID is not set")
+            ctx.shutdown()
+            return
 
         participant_identity = str(phone_number)
         try:
@@ -218,6 +215,7 @@ async def entrypoint(ctx: JobContext) -> None:
                     wait_until_answered=True,
                 )
             )
+            await session_started
             participant = await ctx.wait_for_participant(identity=participant_identity)
             logger.info(f"participant joined: {participant.identity}")
             agent.set_participant(participant)
@@ -228,15 +226,10 @@ async def entrypoint(ctx: JobContext) -> None:
                 f"{e.metadata.get('sip_status')}"
             )
             ctx.shutdown()
-            return
     else:
-        await session.start(
-            agent=agent,
-            room=ctx.room,
-            room_input_options=RoomInputOptions(),
-        )
+        await session_started
         await session.generate_reply(
-            instructions="Say warmly and naturally: Hey, this is Vinod calling from VNS Creatives—did I catch you at a bad time?"
+            instructions="Greet the user warmly and ask how you can help with 3D product visualization or commercial video."
         )
 
 
