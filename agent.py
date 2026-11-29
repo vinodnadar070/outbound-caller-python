@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import io
 import json
 import logging
 import os
-import wave
 from typing import Any
 
-import httpx
+import edge_tts
 from dotenv import load_dotenv
 from livekit import api, rtc
 from livekit.agents import (
@@ -31,162 +28,73 @@ logger = logging.getLogger("outbound-caller")
 logger.setLevel(logging.INFO)
 
 outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
-GEMINI_TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
-# Female Gemini voices: Aoede (warm/conversational), Kore (firm/clear), Leda (youthful), Zephyr (bright)
-GEMINI_TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Aoede")
-GEMINI_SAMPLE_RATE = 24000
-GEMINI_NUM_CHANNELS = 1
+# Female neural voices: en-IN-NeerjaNeural (Indian English), en-US-JennyNeural, en-US-AriaNeural
+EDGE_TTS_VOICE = os.getenv("EDGE_TTS_VOICE", "en-IN-NeerjaNeural")
+EDGE_SAMPLE_RATE = 24000
+EDGE_NUM_CHANNELS = 1
 
 
-class GeminiTTS(tts.TTS):
-    """Lightweight TTS adapter using Gemini's generateContent audio output with connection reuse."""
+class EdgeTTS(tts.TTS):
+    """TTS adapter using edge-tts neural speech synthesis without API quota caps."""
 
-    def __init__(
-        self,
-        *,
-        api_key: str,
-        model: str = GEMINI_TTS_MODEL,
-        voice_name: str = GEMINI_TTS_VOICE,
-    ) -> None:
+    def __init__(self, *, voice: str = EDGE_TTS_VOICE) -> None:
         super().__init__(
             capabilities=tts.TTSCapabilities(streaming=False),
-            sample_rate=GEMINI_SAMPLE_RATE,
-            num_channels=GEMINI_NUM_CHANNELS,
+            sample_rate=EDGE_SAMPLE_RATE,
+            num_channels=EDGE_NUM_CHANNELS,
         )
-        self._api_key = api_key
-        self._model = model.removeprefix("models/")
-        self._voice_name = voice_name
-        self._client: httpx.AsyncClient | None = None
-
-    def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=20.0)
-        return self._client
+        self._voice = voice
 
     def synthesize(
         self,
         text: str,
         *,
         conn_options: tts.APIConnectOptions | None = None,
-    ) -> GeminiChunkedStream:
-        return GeminiChunkedStream(
+    ) -> EdgeChunkedStream:
+        return EdgeChunkedStream(
             tts=self,
             input_text=text,
-            api_key=self._api_key,
-            model=self._model,
-            voice_name=self._voice_name,
+            voice=self._voice,
             conn_options=conn_options,
         )
 
 
-class GeminiChunkedStream(tts.ChunkedStream):
+class EdgeChunkedStream(tts.ChunkedStream):
     def __init__(
         self,
         *,
-        tts: GeminiTTS,
+        tts: EdgeTTS,
         input_text: str,
-        api_key: str,
-        model: str,
-        voice_name: str,
+        voice: str,
         conn_options: tts.APIConnectOptions | None = None,
     ) -> None:
         super().__init__(tts=tts, input_text=input_text, conn_options=conn_options)
-        self._api_key = api_key
-        self._model = model
-        self._voice_name = voice_name
+        self._voice = voice
 
     async def _run(self, output_emitter: tts.AudioEmitter) -> None:
         cleaned = (self._input_text or "").strip()
         if not cleaned:
             return
 
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self._model}:generateContent"
-        )
-        payload: dict[str, Any] = {
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [{"text": cleaned}],
-                }
-            ],
-            "generationConfig": {
-                "responseModalities": ["AUDIO"],
-                "speechConfig": {
-                    "voiceConfig": {
-                        "prebuiltVoiceConfig": {
-                            "voiceName": self._voice_name,
-                        }
-                    }
-                },
-            },
-        }
+        communicate = edge_tts.Communicate(cleaned, self._voice)
+        mp3_buf = bytearray()
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                mp3_buf.extend(chunk["data"])
 
-        client = self._tts._get_client()
-        resp = await client.post(
-            url,
-            params={"key": self._api_key},
-            json=payload,
-        )
-        if resp.status_code >= 400:
-            logger.error(
-                f"Gemini TTS HTTP {resp.status_code}: {resp.text[:300]}"
-            )
-            resp.raise_for_status()
-
-        data = resp.json()
-
-        pcm_bytes, sample_rate, channels = _extract_audio_from_gemini_response(data)
-        if not pcm_bytes:
-            logger.warning("Gemini TTS returned no inline audio bytes; skipping segment")
+        if not mp3_buf:
+            logger.warning("Edge TTS returned no audio bytes; skipping segment")
             return
 
-        request_id = f"gem-tts-{id(self)}"
+        request_id = f"edge-tts-{id(self)}"
         output_emitter.initialize(
             request_id=request_id,
-            sample_rate=sample_rate,
-            num_channels=channels,
-            mime_type="audio/pcm",
+            sample_rate=EDGE_SAMPLE_RATE,
+            num_channels=EDGE_NUM_CHANNELS,
+            mime_type="audio/mp3",
         )
-        output_emitter.push(pcm_bytes)
+        output_emitter.push(bytes(mp3_buf))
         output_emitter.flush()
-
-
-def _extract_audio_from_gemini_response(data: dict[str, Any]) -> tuple[bytes, int, int]:
-    """Extract raw 16-bit PCM bytes, sample rate, and channel count from Gemini response."""
-    candidates = data.get("candidates") or []
-    for cand in candidates:
-        content = cand.get("content") or {}
-        for part in content.get("parts") or []:
-            inline = part.get("inlineData") or part.get("inline_data")
-            if not inline:
-                continue
-            b64_data = inline.get("data")
-            if not b64_data:
-                continue
-            mime = (inline.get("mimeType") or inline.get("mime_type") or "").lower()
-            raw = base64.b64decode(b64_data)
-
-            # If WAV header is present, strip header and read format parameters
-            if raw[:4] == b"RIFF":
-                with wave.open(io.BytesIO(raw), "rb") as wf:
-                    sr = wf.getframerate() or GEMINI_SAMPLE_RATE
-                    ch = wf.getnchannels() or GEMINI_NUM_CHANNELS
-                    frames = wf.readframes(wf.getnframes())
-                    return frames, sr, ch
-
-            # Otherwise treat as raw PCM (default 24kHz mono 16-bit LE)
-            sample_rate = GEMINI_SAMPLE_RATE
-            if "rate=" in mime:
-                try:
-                    rate_part = mime.split("rate=", 1)[1].split(";", 1)[0].strip()
-                    sample_rate = int(rate_part)
-                except ValueError:
-                    sample_rate = GEMINI_SAMPLE_RATE
-            return raw, sample_rate, GEMINI_NUM_CHANNELS
-
-    return b"", GEMINI_SAMPLE_RATE, GEMINI_NUM_CHANNELS
 
 
 class OutboundCaller(Agent):
@@ -414,15 +322,8 @@ async def entrypoint(ctx: JobContext) -> None:
     company_name = dial_info.get("company_name", "your brand")
 
     groq_api_key = os.getenv("GROQ_API_KEY")
-    google_api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-
     if not groq_api_key:
         logger.error("GROQ_API_KEY is not set in the environment")
-        ctx.shutdown()
-        return
-
-    if not google_api_key:
-        logger.error("Neither GOOGLE_API_KEY nor GEMINI_API_KEY is set for TTS")
         ctx.shutdown()
         return
 
@@ -438,11 +339,7 @@ async def entrypoint(ctx: JobContext) -> None:
         vad=vad,
         stt=groq.STT(model="whisper-large-v3-turbo", api_key=groq_api_key),
         llm=groq.LLM(model="openai/gpt-oss-120b", api_key=groq_api_key),
-        tts=GeminiTTS(
-            api_key=google_api_key,
-            model=GEMINI_TTS_MODEL,
-            voice_name=GEMINI_TTS_VOICE,
-        ),
+        tts=EdgeTTS(voice=EDGE_TTS_VOICE),
         min_endpointing_delay=0.2,
     )
 
