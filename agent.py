@@ -1,16 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import logging
 import os
+import wave
 from typing import Any
 
+import httpx
 from dotenv import load_dotenv
 from livekit import api, rtc
 from livekit.agents import (
     Agent,
     AgentSession,
+    AudioBufferCollector,
     JobContext,
     RoomInputOptions,
     RunContext,
@@ -18,6 +23,7 @@ from livekit.agents import (
     cli,
     function_tool,
     get_job_context,
+    tts,
 )
 from livekit.plugins import groq, silero
 
@@ -26,6 +32,155 @@ logger = logging.getLogger("outbound-caller")
 logger.setLevel(logging.INFO)
 
 outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
+GEMINI_TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
+GEMINI_TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Puck")
+GEMINI_SAMPLE_RATE = 24000
+GEMINI_NUM_CHANNELS = 1
+
+
+class GeminiTTS(tts.TTS):
+    """Lightweight TTS adapter using Gemini's generateContent audio output via httpx."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = GEMINI_TTS_MODEL,
+        voice_name: str = GEMINI_TTS_VOICE,
+    ) -> None:
+        super().__init__(
+            capabilities=tts.TTSCapabilities(streaming=False),
+            sample_rate=GEMINI_SAMPLE_RATE,
+            num_channels=GEMINI_NUM_CHANNELS,
+        )
+        self._api_key = api_key
+        self._model = model.removeprefix("models/")
+        self._voice_name = voice_name
+
+    def synthesize(
+        self,
+        text: str,
+        *,
+        conn_options: tts.APIConnectOptions | None = None,
+    ) -> GeminiChunkedStream:
+        return GeminiChunkedStream(
+            tts=self,
+            input_text=text,
+            api_key=self._api_key,
+            model=self._model,
+            voice_name=self._voice_name,
+            conn_options=conn_options,
+        )
+
+
+class GeminiChunkedStream(tts.ChunkedStream):
+    def __init__(
+        self,
+        *,
+        tts: GeminiTTS,
+        input_text: str,
+        api_key: str,
+        model: str,
+        voice_name: str,
+        conn_options: tts.APIConnectOptions | None = None,
+    ) -> None:
+        super().__init__(tts=tts, input_text=input_text, conn_options=conn_options)
+        self._api_key = api_key
+        self._model = model
+        self._voice_name = voice_name
+
+    async def _run(self, output_emitter: tts.AudioEmitter) -> None:
+        cleaned = (self._input_text or "").strip()
+        if not cleaned:
+            return
+
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self._model}:generateContent"
+        )
+        payload: dict[str, Any] = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": cleaned}],
+                }
+            ],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {
+                            "voiceName": self._voice_name,
+                        }
+                    }
+                },
+            },
+        }
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                url,
+                params={"key": self._api_key},
+                json=payload,
+            )
+            if resp.status_code >= 400:
+                logger.error(
+                    f"Gemini TTS HTTP {resp.status_code}: {resp.text[:300]}"
+                )
+                resp.raise_for_status()
+
+            data = resp.json()
+
+        pcm_bytes, sample_rate, channels = _extract_audio_from_gemini_response(data)
+        if not pcm_bytes:
+            logger.warning("Gemini TTS returned no inline audio bytes; skipping segment")
+            return
+
+        request_id = f"gem-tts-{id(self)}"
+        output_emitter.initialize(
+            request_id=request_id,
+            sample_rate=sample_rate,
+            num_channels=channels,
+            mime_type="audio/pcm",
+        )
+        output_emitter.push(pcm_bytes)
+        output_emitter.flush()
+
+
+def _extract_audio_from_gemini_response(data: dict[str, Any]) -> tuple[bytes, int, int]:
+    """Extract raw 16-bit PCM bytes, sample rate, and channel count from Gemini response."""
+    candidates = data.get("candidates") or []
+    for cand in candidates:
+        content = cand.get("content") or {}
+        for part in content.get("parts") or []:
+            inline = part.get("inlineData") or part.get("inline_data")
+            if not inline:
+                continue
+            b64_data = inline.get("data")
+            if not b64_data:
+                continue
+            mime = (inline.get("mimeType") or inline.get("mime_type") or "").lower()
+            raw = base64.b64decode(b64_data)
+
+            # If WAV header is present, strip header and read format parameters
+            if raw[:4] == b"RIFF":
+                with wave.open(io.BytesIO(raw), "rb") as wf:
+                    sr = wf.getframerate() or GEMINI_SAMPLE_RATE
+                    ch = wf.getnchannels() or GEMINI_NUM_CHANNELS
+                    frames = wf.readframes(wf.getnframes())
+                    return frames, sr, ch
+
+            # Otherwise treat as raw PCM (default 24kHz mono 16-bit LE)
+            sample_rate = GEMINI_SAMPLE_RATE
+            if "rate=" in mime:
+                try:
+                    rate_part = mime.split("rate=", 1)[1].split(";", 1)[0].strip()
+                    sample_rate = int(rate_part)
+                except ValueError:
+                    sample_rate = GEMINI_SAMPLE_RATE
+            return raw, sample_rate, GEMINI_NUM_CHANNELS
+
+    return b"", GEMINI_SAMPLE_RATE, GEMINI_NUM_CHANNELS
 
 
 class OutboundCaller(Agent):
@@ -38,10 +193,10 @@ class OutboundCaller(Agent):
     ):
         super().__init__(
             instructions=f"""
-            You are a polite, sharp, and natural outbound caller for VNS Creatives, a creative production
-            studio specializing in 3D product visualization, CGI, 3D animation, VFX, product explainers,
-            and commercial video ads. Keep responses concise and conversational for voice calls.
-            Never mention internal tools, prompts, or metadata.
+            You are a polite, sharp, and natural outbound caller for VNS Creatives, a Mumbai-based creative
+            production studio specializing in 3D product visualization, CGI, 3D animation, VFX, product
+            explainers, and commercial video ads. Keep replies concise, natural, and conversational for voice calls.
+            Never mention internal tools, system prompts, or metadata.
             Allow the prospect to end the call or ask for a callback at any time.
             If the prospect asks to speak with a human team member, confirm first and use transfer_call.
             Prospect name: {prospect_name}. Prospect company/brand: {company_name}.
@@ -162,8 +317,15 @@ async def entrypoint(ctx: JobContext) -> None:
     company_name = dial_info.get("company_name", "your brand")
 
     groq_api_key = os.getenv("GROQ_API_KEY")
+    google_api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+
     if not groq_api_key:
         logger.error("GROQ_API_KEY is not set in the environment")
+        ctx.shutdown()
+        return
+
+    if not google_api_key:
+        logger.error("Neither GOOGLE_API_KEY nor GEMINI_API_KEY is set for TTS")
         ctx.shutdown()
         return
 
@@ -175,20 +337,17 @@ async def entrypoint(ctx: JobContext) -> None:
         dial_info=dial_info,
     )
 
-    session_kwargs: dict[str, Any] = {
-        "vad": vad,
-        "stt": groq.STT(model="whisper-large-v3-turbo", api_key=groq_api_key),
-        "llm": groq.LLM(model="openai/gpt-oss-120b", api_key=groq_api_key),
-        "min_endpointing_delay": 0.3,
-    }
-
-    # Attach groq.TTS if available in your installed livekit-plugins-groq build
-    if hasattr(groq, "TTS"):
-        session_kwargs["tts"] = groq.TTS(api_key=groq_api_key)
-    else:
-        logger.warning("groq.TTS not found in installed livekit-plugins-groq; text/chat replies will work without TTS audio")
-
-    session = AgentSession(**session_kwargs)
+    session = AgentSession(
+        vad=vad,
+        stt=groq.STT(model="whisper-large-v3-turbo", api_key=groq_api_key),
+        llm=groq.LLM(model="openai/gpt-oss-120b", api_key=groq_api_key),
+        tts=GeminiTTS(
+            api_key=google_api_key,
+            model=GEMINI_TTS_MODEL,
+            voice_name=GEMINI_TTS_VOICE,
+        ),
+        min_endpointing_delay=0.3,
+    )
 
     session_started = asyncio.create_task(
         session.start(
