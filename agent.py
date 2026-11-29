@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import logging
 import os
 import re
+import unicodedata
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -474,10 +476,18 @@ async def _llm_selftest(model: Any, name: str = "") -> None:
                 pass
 
 
-# --- Fast replies: FAQ + introduction from the database (no LLM call) -------------
+# --- Fast replies: FAQ + learned answers from the Google Sheet (no LLM call) ------
 FAQ_ENABLED = os.getenv("FAQ_ENABLED", "1") == "1"
 FAQ_MAX_WORDS = int(os.getenv("FAQ_MAX_WORDS", "12"))  # longer sentences go to the LLM
 _NEVER = re.compile(r"(?!x)x")  # a pattern that never matches (used for the intro row)
+
+# Self-learning: a question the FAQ cannot answer goes to the LLM, and the question plus the
+# LLM's spoken answer is saved to the "Learned" tab of the Sheet. Next time it is answered from there.
+LEARN_ENABLED = os.getenv("LEARN_ENABLED", "1") == "1"
+# 1 = new answers are used straight away. 0 = they wait for you to type YES in the Use column.
+LEARN_AUTO_USE = os.getenv("LEARN_AUTO_USE", "1") == "1"
+LEARN_MATCH = float(os.getenv("LEARN_MATCH", "0.85"))  # 0-1, how similar a question must be
+LEARN_MAX_WORDS = int(os.getenv("LEARN_MAX_WORDS", "20"))
 
 # First reply after the opener: "yes / sure / go ahead" and not "busy / not now".
 _YES = re.compile(
@@ -491,12 +501,63 @@ _NO = re.compile(
     re.I,
 )
 
+# Never learn anything about money or time: those answers must stay with the team.
+_NEVER_LEARN = re.compile(
+    r"\b(prices?|pricing|costs?|charges?|rates?|quotes?|quotation|budget|how much|fees?|expensive|cheap"
+    r"|discount|payment|invoice|how long|turnaround|deadline|delivery)\b"
+    r"|कीमत|रेट|खर्च|पैसे|चार्ज|कितना|कितने|कब\s*तक",
+    re.I,
+)
+# The caller talking about themselves, not asking about us: the answer is only true for that call.
+_PERSONAL = re.compile(
+    r"\b(my|our|mine|i am|i'm|we are|we're|i sell|we sell|i want|i need|we need|we want|call me"
+    r"|my name|i have|we have)\b",
+    re.I,
+)
+_QUESTION_START = re.compile(
+    r"^(what|how|which|who|whom|whose|where|when|why|do|does|did|can|could|is|are|was|were|will|would"
+    r"|should|have|has|tell me|any)\b",
+    re.I,
+)
+
 # Extra lead info to record when a FAQ answer is used (the LLM never saw the turn).
 _NOTE_FOR_TAG: dict[str, tuple[str, str]] = {
     "portfolio": ("followup", "asked for portfolio, channel not chosen yet"),
+    "pricing": ("other", "asked about pricing, team to send an estimate"),
 }
 
 _bg_tasks: set[asyncio.Task] = set()
+
+
+def _norm_q(text: str) -> str:
+    """Lower-case a question and drop punctuation. Keeps Indic letters AND vowel signs."""
+    out = []
+    for ch in (text or "").lower():
+        if ch.isalnum() or unicodedata.category(ch).startswith("M"):
+            out.append(ch)
+        else:
+            out.append(" ")
+    return " ".join("".join(out).split())
+
+
+def _worth_learning(question: str, answer: str, lang: str) -> bool:
+    """Only generic questions about VNS Creatives are saved, never caller-specific talk."""
+    words = len(question.split())
+    if words < 3 or words > LEARN_MAX_WORDS:
+        return False
+    if len(answer) < 15 or len(answer) > 400:
+        return False
+    if re.search(r"\b\d+\b", answer):  # a stand-alone number (price, days, years): leave it to the team
+        return False  # words like D2C or 3D are fine
+    if _NEVER_LEARN.search(question) or _NEVER_LEARN.search(answer):
+        return False
+    if _PERSONAL.search(question):
+        return False
+    if _is_junk_transcript(question):
+        return False
+    if lang == "en" and "?" not in question and not _QUESTION_START.search(question.strip()):
+        return False
+    return True
 
 
 def _compile_faq(rows: list[tuple[str, str, str, str]]) -> dict[str, list[tuple[str, re.Pattern, str]]]:
@@ -510,6 +571,89 @@ def _compile_faq(rows: list[tuple[str, str, str, str]]) -> dict[str, list[tuple[
             continue
         out.setdefault(lang, []).append((tag, rx, answer))
     return out
+
+
+def _compile_learned(rows: list[tuple[str, str, str]]) -> dict[str, list[tuple[str, str]]]:
+    """(lang, question, answer) rows -> {lang: [(normalised_question, answer)]}."""
+    out: dict[str, list[tuple[str, str]]] = {}
+    for lang, question, answer in rows:
+        nq = _norm_q(question)
+        if nq and answer:
+            out.setdefault(lang, []).append((nq, answer))
+    return out
+
+
+def _keywords_to_regex(cell: str) -> str:
+    """'price, cost' -> regex. A cell starting with 're:' is used as a raw regex."""
+    cell = (cell or "").strip()
+    if not cell:
+        return ""
+    if cell.lower().startswith("re:"):
+        return cell[3:].strip()
+    alts = []
+    for p in (x.strip() for x in re.split(r"[,\n]", cell)):
+        if not p:
+            continue
+        esc = re.escape(p)
+        # \b only works for Latin words; Indic scripts match as plain substrings
+        alts.append(rf"\b{esc}\b" if re.fullmatch(r"[A-Za-z0-9 '\-]+", p) else esc)
+    return "|".join(alts)
+
+
+# --- Google Sheet (Apps Script web app) -----------------------------------------
+async def _sheet_get(action: str) -> list[dict[str, Any]]:
+    url = os.getenv("LEAD_WEBHOOK_URL")
+    if not url:
+        raise RuntimeError("LEAD_WEBHOOK_URL not set")
+    params = {"action": action, "secret": os.getenv("LEAD_WEBHOOK_SECRET", "")}
+    async with aiohttp.ClientSession() as http:
+        async with http.get(url, params=params, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            data = await resp.json(content_type=None)
+    if not data.get("ok"):
+        raise RuntimeError(f"sheet '{action}' failed: {data.get('error')}")
+    return data.get("rows", [])
+
+
+async def _load_faq_from_sheet() -> list[tuple[str, str, str, str]]:
+    rows = await _sheet_get("faq")
+    return [
+        (r["tag"], r["lang"], _keywords_to_regex(r["pattern"]), r["answer"])
+        for r in rows
+    ]
+
+
+async def _load_learned_from_sheet() -> list[tuple[str, str, str]]:
+    rows = await _sheet_get("learned")
+    return [(r["lang"], r["question"], r["answer"]) for r in rows]
+
+
+def _learn_bg(question: str, lang: str, answer: str, phone: str | None) -> None:
+    """Send a new question + answer to the Sheet without slowing the call."""
+    url = os.getenv("LEAD_WEBHOOK_URL")
+    if not url:
+        return
+
+    async def _run() -> None:
+        payload = {
+            "action": "learn",
+            "secret": os.getenv("LEAD_WEBHOOK_SECRET", ""),
+            "question": question,
+            "lang": lang,
+            "answer": answer,
+            "phone": phone or "",
+            "use": "YES" if LEARN_AUTO_USE else "REVIEW",
+        }
+        try:
+            async with aiohttp.ClientSession() as http:
+                async with http.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=25)) as resp:
+                    body = (await resp.text())[:120].replace("\n", " ")
+                    logger.info(f"learned saved [{lang}] {question!r}: {resp.status} {body}")
+        except Exception as e:
+            logger.warning(f"could not save learned answer: {e!r}")
+
+    task = asyncio.create_task(_run())
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
 
 
 def _log_question_bg(phone: str | None, lang: str, text: str, handled_by: str) -> None:
@@ -605,6 +749,9 @@ HOW YOU SPEAK:
 - Never write laughter, sighs or stage directions. No "haha", no "*smiles*", no
   emojis, no symbols, no lists. Just words a person would say.
 - Do not repeat the same question twice. Do not repeat what they just said back to them.
+- When the caller asks a general question about the studio, answer it in a clean,
+  complete way that would still be correct if a different caller asked the same
+  thing later. Do not mention the caller's name or details in that answer.
 
 HOW THE CONVERSATION GOES:
 0. Right after they say yes to the opening question, introduce the studio before you
@@ -627,9 +774,16 @@ HOW THE CONVERSATION GOES:
    cost depends on things like how many products or shots, how complex the
    product is, how realistic it needs to be, and video length. The team can
    give a proper estimate once they understand the need. Offer that, once.
-6. When the caller shares something useful (what they sell, what they need, interest,
-   timing, preferred language, a callback time), quietly call save_lead_notes.
-   Never mention saving or notes.
+6. Quietly find out these things over the conversation, one at a time, only when it
+   fits naturally. Never ask them like a form, and never ask more than one per reply:
+   - what they sell or what content they need
+   - whether they have a launch or campaign coming up, and roughly when
+   - how they would like to hear from the team (WhatsApp, email or a callback) and when
+   Do not ask for a budget or a price range. If they bring up a budget on their own,
+   note it. After each useful answer, quietly call save_lead_notes with requirement,
+   interest_level (none, low, medium or high), timing_or_budget, followup and
+   preferred_language. Before you end the call, always call save_lead_notes once with
+   your final interest_level. Never mention saving or notes.
 7. If they say it is a bad time, offer a callback and ask when. If not interested,
    thank them warmly and use end_call.
 
@@ -657,8 +811,11 @@ Company or brand: {company_name}
         self.notes: dict[str, Any] = {}
         self.lang: str = "en"  # every call starts in English
         self.stt_ref: Any = None  # set by entrypoint so we can steer the STT fallback
-        self.faq: dict[str, list[tuple[str, re.Pattern, str]]] = {}  # loaded from the db
+        self.faq: dict[str, list[tuple[str, re.Pattern, str]]] = {}  # loaded from the Sheet / db
+        self.learned: dict[str, list[tuple[str, str]]] = {}  # loaded from the Sheet "Learned" tab
         self._faq_used: set[str] = set()  # each FAQ answer is given once; a repeat goes to the LLM
+        self._learned_used: set[str] = set()  # same rule for learned answers
+        self._pending_q: tuple[str, str] | None = None  # question waiting for the LLM's answer
         self._turns = 0
         self.intro_done = False
 
@@ -701,6 +858,7 @@ Company or brand: {company_name}
         self.update_language(None, text)
 
         self._turns += 1
+        self._pending_q = None
         phone = self.dial_info.get("phone_number")
         fast = self._fast_reply(text)
         if fast:
@@ -711,49 +869,89 @@ Company or brand: {company_name}
             raise StopResponse()
 
         _log_question_bg(phone, self.lang, text, "llm")
+        # Remember the question: when the LLM's answer arrives it may be saved to the Sheet.
+        if LEARN_ENABLED:
+            self._pending_q = (text, self.lang)
         turn_ctx.add_message(role="system", content=self._lang_note())
 
+    def on_assistant_text(self, answer: str) -> None:
+        """Called with each finished assistant message. Saves LLM answers to unique questions."""
+        pending = self._pending_q
+        if not pending or not answer:
+            return
+        self._pending_q = None
+        question, lang = pending
+        if not _worth_learning(question, answer, lang):
+            logger.info(f"not learning: {question!r}")
+            return
+        _learn_bg(question, lang, answer, self.dial_info.get("phone_number"))
+
     def _fast_reply(self, text: str) -> tuple[str, str] | None:
-        """Return (handled_by, answer) for a turn we can answer from the database, else None."""
-        if not FAQ_ENABLED or not self.faq:
+        """Return (handled_by, answer) for a turn we can answer from the Sheet, else None."""
+        if not FAQ_ENABLED:
             return None
-        rows = self.faq.get(self.lang)
-        if not rows:
-            return None  # no rows for this language: the LLM handles it
+        rows = self.faq.get(self.lang) or []
         words = len(text.split())
 
-        # 1) First reply after the opener ("yes, go ahead") -> company introduction.
-        if (
-            self._turns == 1
-            and not self.intro_done
-            and words <= 6
-            and _YES.search(text)
-            and not _NO.search(text)
-        ):
-            for tag, _rx, answer in rows:
-                if tag == "intro":
-                    self.intro_done = True
-                    return "intro", answer
+        if rows:
+            # 1) First reply after the opener ("yes, go ahead") -> company introduction.
+            if (
+                self._turns == 1
+                and not self.intro_done
+                and words <= 6
+                and _YES.search(text)
+                and not _NO.search(text)
+            ):
+                for tag, _rx, answer in rows:
+                    if tag == "intro":
+                        self.intro_done = True
+                        return "intro", answer
 
-        # 2) Common questions. Long sentences and questions that match two topics go to the LLM.
-        if words > FAQ_MAX_WORDS:
+            # 2) Common questions. Questions that match two topics go to the LLM.
+            if words <= FAQ_MAX_WORDS:
+                hits = [
+                    (tag, answer)
+                    for tag, rx, answer in rows
+                    if tag != "intro" and tag not in self._faq_used and rx.search(text)
+                ]
+                if len(hits) > 1:
+                    return None
+                if len(hits) == 1:
+                    tag, answer = hits[0]
+                    self._faq_used.add(tag)
+                    if tag == "services":
+                        self.intro_done = True
+                    self.notes["faq_asked"] = ",".join(sorted(self._faq_used))
+                    if tag in _NOTE_FOR_TAG:
+                        key, value = _NOTE_FOR_TAG[tag]
+                        self.notes.setdefault(key, value)
+                    return f"faq:{tag}", answer
+
+        # 3) Questions the LLM answered on an earlier call.
+        return self._learned_reply(text, words)
+
+    def _learned_reply(self, text: str, words: int) -> tuple[str, str] | None:
+        if not LEARN_ENABLED or words < 2 or words > LEARN_MAX_WORDS:
             return None
-        hits = [
-            (tag, answer)
-            for tag, rx, answer in rows
-            if tag != "intro" and tag not in self._faq_used and rx.search(text)
-        ]
-        if len(hits) != 1:
+        rows = self.learned.get(self.lang)
+        if not rows:
             return None
-        tag, answer = hits[0]
-        self._faq_used.add(tag)
-        if tag == "services":
-            self.intro_done = True
-        self.notes["faq_asked"] = ",".join(sorted(self._faq_used))
-        if tag in _NOTE_FOR_TAG:
-            key, value = _NOTE_FOR_TAG[tag]
-            self.notes.setdefault(key, value)
-        return f"faq:{tag}", answer
+        q = _norm_q(text)
+        if not q:
+            return None
+        best: tuple[float, str, str] | None = None
+        for nq, answer in rows:
+            if nq in self._learned_used:
+                continue
+            score = 1.0 if nq == q else difflib.SequenceMatcher(None, q, nq).ratio()
+            if score >= LEARN_MATCH and (best is None or score > best[0]):
+                best = (score, nq, answer)
+        if best is None:
+            return None
+        score, nq, answer = best
+        self._learned_used.add(nq)
+        logger.info(f"learned match {score:.2f}: {q!r} ~ {nq!r}")
+        return "learned", answer
 
     def set_participant(self, participant: rtc.RemoteParticipant) -> None:
         self.participant = participant
@@ -1082,14 +1280,61 @@ async def _webhook_selftest() -> None:
             "A script ID will not work."
         )
     try:
-        import aiohttp
-
         async with aiohttp.ClientSession() as http:
             async with http.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                 body = (await resp.text())[:100].replace("\n", " ")
                 logger.info(f"webhook check: status {resp.status}, body {body!r}")
     except Exception as e:
         logger.error(f"webhook check FAILED: {e!r}")
+
+
+async def _make_summary(record: dict) -> str:
+    """2-3 sentence English summary of the call, written by the LLM at the end."""
+    transcript = record.get("transcript", [])
+    if not any(t.get("role") == "user" and t.get("text") for t in transcript):
+        return "No conversation: the call was not answered or ended immediately."
+
+    n = record.get("notes", {})
+    fallback = (
+        f"Language: {record.get('language')}. Interest: {n.get('interest_level', 'unknown')}. "
+        f"Requirement: {n.get('requirement', 'not captured')}. "
+        f"Follow-up: {n.get('followup', 'none')}."
+    )
+    lines = [
+        f"{'Caller' if t['role'] == 'user' else 'Neha'}: {t['text']}"
+        for t in transcript if t.get("text")
+    ]
+    prompt = (
+        "Summarise this sales call in 2 to 3 short English sentences for a team member: "
+        "what the caller sells or needs, how interested they are, timing, and the agreed next step "
+        "(callback, WhatsApp or email, discovery call, or do not contact). "
+        "Do not invent anything that was not said.\n\n"
+        + "\n".join(lines)[:6000]
+    )
+    client = openai.AsyncClient(
+        base_url="https://api.groq.com/openai/v1",
+        api_key=os.environ["GROQ_API_KEY"],
+        timeout=12,
+    )
+    try:
+        for model in [LLM_MODEL] + LLM_FALLBACKS:
+            try:
+                extra = {"reasoning_effort": "low"} if "gpt-oss" in model else {}
+                resp = await client.chat.completions.create(
+                    model=model,
+                    messages=[{"role": "user", "content": prompt}],
+                    max_tokens=500,
+                    temperature=0.2,
+                    extra_body=extra,
+                )
+                text = (resp.choices[0].message.content or "").strip()
+                if text:
+                    return text
+            except Exception as e:
+                logger.warning(f"summary failed on {model}: {e!r}")
+    finally:
+        await client.close()
+    return fallback
 
 
 async def _save_call_record(agent: OutboundCaller, session: AgentSession, ctx: JobContext) -> None:
@@ -1116,6 +1361,12 @@ async def _save_call_record(agent: OutboundCaller, session: AgentSession, ctx: J
         return
 
     try:
+        record["summary"] = await _make_summary(record)
+    except Exception as e:
+        logger.error(f"summary failed: {e!r}")
+        record["summary"] = ""
+
+    try:
         await asyncio.to_thread(db.save_call, record)
     except Exception as e:
         logger.error(f"could not save call to SQLite: {e!r}")
@@ -1129,8 +1380,6 @@ async def _save_call_record(agent: OutboundCaller, session: AgentSession, ctx: J
     url = os.getenv("LEAD_WEBHOOK_URL")
     if url:
         try:
-            import aiohttp
-
             payload = {**record, "secret": os.getenv("LEAD_WEBHOOK_SECRET", "")}
             async with aiohttp.ClientSession() as http:
                 # Apps Script answers POSTs with a redirect; aiohttp follows it. Cold starts are slow.
@@ -1166,12 +1415,26 @@ async def entrypoint(ctx: JobContext):
         memory=memory,
     )
 
+    # FAQ: the Google Sheet first, the local database if the Sheet cannot be reached.
     try:
-        agent.faq = _compile_faq(await asyncio.to_thread(db.faq_all))
-        faq_counts = {lang: len(rows) for lang, rows in agent.faq.items()}
-        logger.info(f"faq loaded: {faq_counts}")
+        try:
+            faq_rows = await _load_faq_from_sheet()
+            logger.info(f"faq loaded from Sheet: {len(faq_rows)} rows")
+        except Exception as e:
+            logger.warning(f"Sheet FAQ unavailable ({e!r}), using local database")
+            faq_rows = await asyncio.to_thread(db.faq_all)
+        agent.faq = _compile_faq(faq_rows)
+        logger.info(f"faq loaded: { {l: len(r) for l, r in agent.faq.items()} }")
     except Exception as e:
         logger.warning(f"could not load faq, every turn will use the LLM: {e!r}")
+
+    # Learned answers (questions the LLM answered on earlier calls).
+    if LEARN_ENABLED:
+        try:
+            agent.learned = _compile_learned(await _load_learned_from_sheet())
+            logger.info(f"learned loaded: { {l: len(r) for l, r in agent.learned.items()} }")
+        except Exception as e:
+            logger.warning(f"could not load learned answers: {e!r}")
 
     asyncio.create_task(_webhook_selftest())
     llm_inst = _make_llm()
@@ -1220,6 +1483,19 @@ async def entrypoint(ctx: JobContext):
             return
         code = (ev.language or "").split("-")[0].lower()
         agent.update_language(code, ev.transcript or "")
+
+    @session.on("conversation_item_added")
+    def _on_item(ev):
+        # The LLM's finished answer to a question: may be saved to the Sheet for next time.
+        try:
+            item = getattr(ev, "item", None)
+            if item is None or getattr(item, "role", None) != "assistant":
+                return
+            if getattr(item, "interrupted", False):
+                return
+            agent.on_assistant_text((getattr(item, "text_content", None) or "").strip())
+        except Exception as e:
+            logger.warning(f"learn hook failed: {e!r}")
 
     @session.on("metrics_collected")
     def _on_metrics(ev):
