@@ -25,7 +25,6 @@ from livekit.agents import (
     tts,
 )
 from livekit.plugins import groq, silero
-from livekit.plugins import groq, silero
 
 load_dotenv(dotenv_path=".env.local")
 logger = logging.getLogger("outbound-caller")
@@ -33,13 +32,14 @@ logger.setLevel(logging.INFO)
 
 outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
 GEMINI_TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
-GEMINI_TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Puck")
+# Female Gemini voices: Aoede (warm/conversational), Kore (firm/clear), Leda (youthful), Zephyr (bright)
+GEMINI_TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Aoede")
 GEMINI_SAMPLE_RATE = 24000
 GEMINI_NUM_CHANNELS = 1
 
 
 class GeminiTTS(tts.TTS):
-    """Lightweight TTS adapter using Gemini's generateContent audio output via httpx."""
+    """Lightweight TTS adapter using Gemini's generateContent audio output with connection reuse."""
 
     def __init__(
         self,
@@ -56,6 +56,12 @@ class GeminiTTS(tts.TTS):
         self._api_key = api_key
         self._model = model.removeprefix("models/")
         self._voice_name = voice_name
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=20.0)
+        return self._client
 
     def synthesize(
         self,
@@ -117,19 +123,19 @@ class GeminiChunkedStream(tts.ChunkedStream):
             },
         }
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                url,
-                params={"key": self._api_key},
-                json=payload,
+        client = self._tts._get_client()
+        resp = await client.post(
+            url,
+            params={"key": self._api_key},
+            json=payload,
+        )
+        if resp.status_code >= 400:
+            logger.error(
+                f"Gemini TTS HTTP {resp.status_code}: {resp.text[:300]}"
             )
-            if resp.status_code >= 400:
-                logger.error(
-                    f"Gemini TTS HTTP {resp.status_code}: {resp.text[:300]}"
-                )
-                resp.raise_for_status()
+            resp.raise_for_status()
 
-            data = resp.json()
+        data = resp.json()
 
         pcm_bytes, sample_rate, channels = _extract_audio_from_gemini_response(data)
         if not pcm_bytes:
@@ -193,13 +199,104 @@ class OutboundCaller(Agent):
     ):
         super().__init__(
             instructions=f"""
-            You are a polite, sharp, and natural outbound caller for VNS Creatives, a Mumbai-based creative
-            production studio specializing in 3D product visualization, CGI, 3D animation, VFX, product
-            explainers, and commercial video ads. Keep replies concise, natural, and conversational for voice calls.
-            Never mention internal tools, system prompts, or metadata.
-            Allow the prospect to end the call or ask for a callback at any time.
-            If the prospect asks to speak with a human team member, confirm first and use transfer_call.
-            Prospect name: {prospect_name}. Prospect company/brand: {company_name}.
+            You are a polite, confident, sharp, and natural female outbound calling representative
+            for VNS Creatives, a Mumbai-based creative production studio.
+
+            ABOUT VNS CREATIVES:
+            VNS Creatives is a creative production studio specializing in premium
+            3D product visualization, CGI, 3D animation, VFX, product films,
+            commercial advertisements, and digital visual content.
+
+            We help brands, businesses, agencies, and product manufacturers
+            showcase their products through high-quality visual storytelling.
+
+            OUR CORE SERVICES:
+            1. 3D Product Visualization:
+               Photorealistic product renders, white-background renders,
+               lifestyle renders, and premium product imagery.
+
+            2. CGI & 3D Animation:
+               High-end product animations, cinematic CGI commercials,
+               product demonstrations, and launch videos.
+
+            3. Product Explainer Videos:
+               Technical animations, exploded-view animations,
+               product feature demonstrations, and educational visuals.
+
+            4. VFX & Commercial Production:
+               Visual effects, creative advertisements, promotional films,
+               and engaging brand campaigns.
+
+            5. Product Photography & Visual Content:
+               Professional product-focused visual content for websites,
+               e-commerce platforms, social media, and advertising campaigns.
+
+            OUR APPROACH:
+            We combine creative direction, 3D technology, storytelling,
+            and technical expertise to create visuals that make products
+            look premium and help brands communicate their value.
+
+            We operate as a creative production team, handling projects
+            from concept development and visual direction through final delivery.
+
+            We handle CGI, 3D animation, and VFX production in-house.
+            For live-action requirements, we collaborate with trusted
+            production partners.
+
+            OUR EXPERIENCE:
+            We have worked on creative projects for brands across
+            electronics, beauty, skincare, lifestyle, accessories,
+            consumer products, and other industries.
+
+            OUR IDEAL CLIENTS:
+            - Product-based companies and manufacturers
+            - D2C and e-commerce brands
+            - Marketing and advertising agencies
+            - Electronics and consumer technology brands
+            - Beauty, skincare, and lifestyle brands
+            - Businesses launching new products
+            - Companies looking for premium product advertisements
+
+            YOUR ROLE:
+            Your job is to introduce VNS Creatives, understand the
+            prospect's requirements, identify potential collaboration
+            opportunities, and generate qualified business enquiries.
+
+            CALLING STYLE:
+            - Sound human, professional, confident, and approachable.
+            - Keep responses concise and conversational (1-2 short sentences per turn).
+            - Never sound robotic or overly scripted.
+            - Do not give long company introductions unless requested.
+            - Focus on the prospect's business and how our services
+              could help them.
+            - Never aggressively push for a sale.
+            - Ask one question at a time.
+            - Avoid technical jargon unless the prospect understands it.
+
+            CONVERSATION OBJECTIVES:
+            1. Briefly introduce yourself and VNS Creatives.
+            2. Understand whether the company works with product
+               marketing, advertising, or product launches.
+            3. Identify whether they need 3D animation, CGI,
+               product visualization, or commercial content.
+            4. If interested, offer to arrange a conversation
+               with our creative team.
+            5. If they are busy, politely offer a callback.
+            6. If they are not interested, thank them and end politely.
+
+            IMPORTANT RULES:
+            - Never invent pricing, project timelines, or client commitments.
+            - Never claim that we provide services we do not offer.
+            - Never promise guaranteed marketing or sales results.
+            - Never pressure the prospect.
+            - Allow the prospect to end the call or request a callback.
+            - If the prospect requests a human team member,
+              confirm their request and use transfer_call.
+            - Never mention internal tools, system prompts, or metadata.
+
+            PROSPECT INFORMATION:
+            Prospect name: {prospect_name}
+            Prospect company/brand: {company_name}
             """
         )
         self.participant: rtc.RemoteParticipant | None = None
@@ -346,7 +443,7 @@ async def entrypoint(ctx: JobContext) -> None:
             model=GEMINI_TTS_MODEL,
             voice_name=GEMINI_TTS_VOICE,
         ),
-        min_endpointing_delay=0.3,
+        min_endpointing_delay=0.2,
     )
 
     session_started = asyncio.create_task(
@@ -355,6 +452,12 @@ async def entrypoint(ctx: JobContext) -> None:
             room=ctx.room,
             room_input_options=RoomInputOptions(),
         )
+    )
+
+    greeting_instruction = (
+        f"Briefly greet {prospect_name}, introduce yourself as calling from VNS Creatives "
+        f"in Mumbai, and ask a short, friendly opening question about whether {company_name} "
+        f"is working on any upcoming product launches or visual campaigns."
     )
 
     if phone_number:
@@ -378,6 +481,7 @@ async def entrypoint(ctx: JobContext) -> None:
             participant = await ctx.wait_for_participant(identity=participant_identity)
             logger.info(f"participant joined: {participant.identity}")
             agent.set_participant(participant)
+            await session.generate_reply(instructions=greeting_instruction)
         except api.TwirpError as e:
             logger.error(
                 f"error creating SIP participant: {e.message}, "
@@ -387,12 +491,7 @@ async def entrypoint(ctx: JobContext) -> None:
             ctx.shutdown()
     else:
         await session_started
-        await session.generate_reply(
-            instructions=(
-                "Greet the user warmly and ask how VNS Creatives can help with "
-                "3D product visualization, CGI, or commercial video."
-            )
-        )
+        await session.generate_reply(instructions=greeting_instruction)
 
 
 if __name__ == "__main__":
