@@ -49,9 +49,10 @@ outbound_trunk_id = os.getenv("SIP_OUTBOUND_TRUNK_ID")
 LLM_MODEL = os.getenv("GROQ_LLM_MODEL", "openai/gpt-oss-120b")
 # If LLM_MODEL hits a rate limit or errors, these are tried next (comma separated).
 # Groq quotas are per model, so each fallback has its own daily budget.
+# Groq retires models: check the model list at console.groq.com/playground if a name stops working.
 LLM_FALLBACKS = [
     m.strip()
-    for m in os.getenv("GROQ_LLM_FALLBACKS", "llama-3.3-70b-versatile,llama-3.1-8b-instant").split(",")
+    for m in os.getenv("GROQ_LLM_FALLBACKS", "openai/gpt-oss-20b").split(",")
     if m.strip() and m.strip() != LLM_MODEL
 ]
 STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3")
