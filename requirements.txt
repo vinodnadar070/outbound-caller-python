@@ -5,3 +5,5 @@ livekit-plugins-silero
 livekit-plugins-sarvam
 python-dotenv~=1.0
 edge-tts
+openai
+aiohttp
