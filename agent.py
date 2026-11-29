@@ -193,7 +193,7 @@ async def entrypoint(ctx: JobContext) -> None:
         ),
         min_endpointing_delay=0.3,
     )
-    )
+    
 
     if phone_number:
         if not outbound_trunk_id:
