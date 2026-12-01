@@ -1537,16 +1537,20 @@ async def entrypoint(ctx: JobContext):
 
     try:
         if phone_number:
+            trunk = dial_info.get("sip_trunk_id") or outbound_trunk_id
+            logger.info(f"dialing {phone_number!r} via trunk {trunk!r}")
             # Real outbound call
             await ctx.api.sip.create_sip_participant(
                 api.CreateSIPParticipantRequest(
                     room_name=ctx.room.name,
-                    sip_trunk_id=outbound_trunk_id,
+                    sip_trunk_id=trunk,
                     sip_call_to=phone_number,
                     participant_identity=phone_number,
                     wait_until_answered=True,
                 )
             )
+            logger.info("sip participant answered")
+            
             await session_started
             participant = await ctx.wait_for_participant(identity=phone_number)
         else:
